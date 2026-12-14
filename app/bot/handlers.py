@@ -7,7 +7,7 @@ from app.config import settings
 from app.services.publisher import publish_draft
 from app.services.trend_watcher import (
     DRAFTS_STORE,
-    build_draft_from_note,
+    create_content_package,
     run_weekly_trend_digest,
     send_draft_for_approval,
 )
@@ -37,33 +37,45 @@ async def cmd_digest(message: Message) -> None:
         logger.warning("Unauthorized /digest attempt from user_id=%s", user_id)
         return
     await message.answer("Формирую недельный разбор трендов и черновик для Beaugen...")
-    draft = await run_weekly_trend_digest(bot=message.bot, notify_approvers=False)
-    if draft:
-        await send_draft_for_approval(bot=message.bot, draft=draft)
+    await run_weekly_trend_digest(bot=message.bot)
 
 
-@router.callback_query(F.data.startswith("pub:"))
-async def cb_publish_draft(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith(("pub_all:", "pub_tg:", "regen:", "reject:")))
+async def cb_draft_actions(callback: CallbackQuery) -> None:
     user_id = callback.from_user.id if callback.from_user else None
     if not _is_approver(user_id):
-        await callback.answer("Нет прав для публикации", show_alert=True)
+        await callback.answer("Нет прав для этого действия", show_alert=True)
         return
 
-    if not callback.data:
+    if not callback.data or ":" not in callback.data:
         await callback.answer("Некорректные данные кнопки", show_alert=True)
         return
 
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        await callback.answer("Некорректный формат действия", show_alert=True)
-        return
-
-    _, target, draft_id = parts
+    action, draft_id = callback.data.split(":", 1)
     draft = DRAFTS_STORE.get(draft_id)
     if not draft:
         await callback.answer("Черновик не найден или устарел", show_alert=True)
         return
 
+    if action == "reject":
+        DRAFTS_STORE.pop(draft_id, None)
+        await callback.answer("Черновик отклонен")
+        if callback.message:
+            await callback.message.answer(f"Черновик #{draft_id} отклонен и удален.")
+        return
+
+    if action == "regen":
+        await callback.answer("Перегенерирую черновик...")
+        if callback.message:
+            await callback.message.answer(f"Пересобираю черновик #{draft_id}...")
+        new_draft = await create_content_package(
+            raw_input=draft.get("raw_input", ""),
+            source_type=draft.get("source_type", "team_note"),
+        )
+        await send_draft_for_approval(bot=callback.bot, draft=new_draft)
+        return
+
+    target = "both" if action == "pub_all" else "tg"
     await callback.answer("Публикую...")
     result_text = await publish_draft(
         bot=callback.bot,
@@ -86,5 +98,5 @@ async def handle_team_note(message: Message) -> None:
         return
 
     await message.answer("Принял заметку, готовлю пост для Telegram и Reels...")
-    draft = await build_draft_from_note(note_text)
+    draft = await create_content_package(raw_input=note_text, source_type="team_note")
     await send_draft_for_approval(bot=message.bot, draft=draft)
