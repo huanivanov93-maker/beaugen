@@ -47,6 +47,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Beaugen SMM Agent", lifespan=lifespan)
 
 
+app = FastAPI(title="Beaugen SMM Agent", lifespan=lifespan)
+
+
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {"status": "ok"}
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+async def root():
+    return {"service": "beaugen-smm-agent", "status": "ok"}
