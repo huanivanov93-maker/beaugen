@@ -54,15 +54,26 @@ async def publish_to_instagram_or_fallback(
 
 def _extract_draft_fields(draft: Any) -> tuple[str, str, str | None]:
     if isinstance(draft, dict):
-        tg_text = str(draft.get("tg_text") or draft.get("post_text") or draft.get("text") or "").strip()
+        tg_text = str(
+            draft.get("tg_post")
+            or draft.get("tg_text")
+            or draft.get("post_text")
+            or draft.get("text")
+            or ""
+        ).strip()
+        reels_obj = draft.get("reels") if isinstance(draft.get("reels"), dict) else {}
         ig_caption = str(
-            draft.get("ig_caption") or draft.get("reels_caption") or tg_text
+            reels_obj.get("caption_ig")
+            or draft.get("ig_caption")
+            or draft.get("reels_caption")
+            or tg_text
         ).strip()
         video_path = draft.get("video_path")
         return tg_text, ig_caption, str(video_path) if video_path else None
 
     tg_text = str(
-        getattr(draft, "tg_text", None)
+        getattr(draft, "tg_post", None)
+        or getattr(draft, "tg_text", None)
         or getattr(draft, "post_text", None)
         or getattr(draft, "text", None)
         or ""
