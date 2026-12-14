@@ -1,7 +1,10 @@
+import logging
 from enum import Enum
 from openai import AsyncOpenAI
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class TaskComplexity(str, Enum):
@@ -31,6 +34,7 @@ MODEL_ROUTING: dict[TaskComplexity, list[str]] = {
 client = AsyncOpenAI(
     api_key=settings.PROXY_API_KEY,
     base_url=settings.PROXY_BASE_URL,
+    timeout=25.0,
 )
 
 
@@ -46,6 +50,7 @@ async def generate_with_routing(
 
     for model_name in models:
         try:
+            logger.info("LLM request [%s] -> model=%s", complexity.value, model_name)
             kwargs: dict = {
                 "model": model_name,
                 "messages": [
@@ -60,8 +65,10 @@ async def generate_with_routing(
             response = await client.chat.completions.create(**kwargs)
             content = response.choices[0].message.content
             if content:
+                logger.info("LLM success [%s] <- model=%s", complexity.value, model_name)
                 return content.strip()
         except Exception as exc:
+            logger.warning("LLM failed [%s] model=%s: %s", complexity.value, model_name, exc)
             last_error = exc
             continue
 
