@@ -1,6 +1,9 @@
 import os
+from typing import Any
 from aiogram import Bot
 from aiogram.types import FSInputFile
+
+from app.config import settings
 
 
 async def publish_to_telegram(
@@ -47,3 +50,69 @@ async def publish_to_instagram_or_fallback(
 
     # Место для интеграции Instagram Graph API по публичному URL видео
     return "published_api"
+
+
+def _extract_draft_fields(draft: Any) -> tuple[str, str, str | None]:
+    if isinstance(draft, dict):
+        tg_text = str(draft.get("tg_text") or draft.get("post_text") or draft.get("text") or "").strip()
+        ig_caption = str(
+            draft.get("ig_caption") or draft.get("reels_caption") or tg_text
+        ).strip()
+        video_path = draft.get("video_path")
+        return tg_text, ig_caption, str(video_path) if video_path else None
+
+    tg_text = str(
+        getattr(draft, "tg_text", None)
+        or getattr(draft, "post_text", None)
+        or getattr(draft, "text", None)
+        or ""
+    ).strip()
+    ig_caption = str(
+        getattr(draft, "ig_caption", None)
+        or getattr(draft, "reels_caption", None)
+        or tg_text
+    ).strip()
+    video_path = getattr(draft, "video_path", None)
+    return tg_text, ig_caption, str(video_path) if video_path else None
+
+
+async def publish_draft(
+    bot: Bot,
+    draft: Any,
+    target: str,
+    approver_chat_id: int,
+) -> str:
+    tg_text, ig_caption, video_path = _extract_draft_fields(draft)
+    messages: list[str] = []
+
+    if target in ("tg", "tg_only", "both", "tg_and_ig", "all"):
+        if not tg_text:
+            tg_text = "Новый материал клиники Beaugen."
+        await publish_to_telegram(
+            bot=bot,
+            channel_id=settings.TG_CHANNEL_ID,
+            text=tg_text,
+            video_path=video_path,
+        )
+        messages.append("Telegram: опубликовано")
+
+    if target in ("ig", "ig_only", "both", "tg_and_ig", "all"):
+        if not ig_caption:
+            ig_caption = tg_text or "Новый Reels от клиники Beaugen."
+        status = await publish_to_instagram_or_fallback(
+            bot=bot,
+            approver_chat_id=approver_chat_id,
+            ig_user_id=settings.IG_USER_ID,
+            ig_access_token=settings.IG_ACCESS_TOKEN,
+            caption=ig_caption,
+            video_path=video_path,
+        )
+        if status == "fallback_manual":
+            messages.append("Instagram: отправлено в личку для ручной выкладки")
+        else:
+            messages.append("Instagram: опубликовано через API")
+
+    if not messages:
+        return f"Неизвестная цель публикации: {target}"
+
+    return "\n".join(messages)
