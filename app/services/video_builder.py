@@ -35,14 +35,26 @@ def _build_srt_from_scenes(scenes: list[dict], srt_path: str) -> float:
     return max(cursor, 5.0)
 
 
+async def _synthesize_voice(voice_text: str, audio_path: str) -> bool:
+    try:
+        communicate = edge_tts.Communicate(voice_text, voice="ru-RU-SvetlanaNeural", rate="+5%")
+        with open(audio_path, "wb") as audio_file:
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    audio_file.write(chunk["data"])
+        return os.path.exists(audio_path) and os.path.getsize(audio_path) > 0
+    except Exception:
+        return False
+
+
 async def build_reels_video(
     scenes: list[dict],
     video_clips: list[str],
     output_path: str,
 ) -> str:
     """
-    Собирает вертикальный ролик 1080x1920 с озвучкой edge-tts и субтитрами через ffmpeg.
-    Если локальных клипов нет, создает нейтральный темный фон нужной длительности.
+    Собирает вертикальный ролик 1080x1920 с субтитрами через ffmpeg.
+    Озвучку через edge-tts подключает при успехе, а при 403/ошибке собирает видео без падения бота.
     """
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     audio_path = f"{output_path}.mp3"
@@ -54,12 +66,7 @@ async def build_reels_video(
     if not voice_text:
         voice_text = "Подробный разбор ухода за кожей от клиники Beaugen."
 
-    communicate = edge_tts.Communicate(voice_text, voice="ru-RU-SvetlanaNeural", rate="+5%")
-    with open(audio_path, "wb") as audio_file:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_file.write(chunk["data"])
-
+    has_audio = await _synthesize_voice(voice_text, audio_path)
     total_duration = _build_srt_from_scenes(scenes, subs_path)
 
     valid_clips = [c for c in video_clips if c and os.path.exists(c)]
@@ -75,18 +82,15 @@ async def build_reels_video(
         with open(concat_list, "w", encoding="utf-8") as f:
             for clip in valid_clips:
                 f.write(f"file '{os.path.abspath(clip)}'\n")
+        video_inputs = ["-stream_loop", "-1", "-f", "concat", "-safe", "0", "-i", concat_list]
+    else:
+        video_inputs = ["-f", "lavfi", "-i", f"color=c=#1b1719:s=1080x1920:d={total_duration}:r=25"]
 
+    if has_audio:
         cmd = [
             "ffmpeg",
             "-y",
-            "-stream_loop",
-            "-1",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            concat_list,
+            *video_inputs,
             "-i",
             audio_path,
             "-t",
@@ -109,12 +113,9 @@ async def build_reels_video(
         cmd = [
             "ffmpeg",
             "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            f"color=c=#1b1719:s=1080x1920:d={total_duration}:r=25",
-            "-i",
-            audio_path,
+            *video_inputs,
+            "-t",
+            str(total_duration),
             "-vf",
             vf_filter,
             "-c:v",
@@ -123,10 +124,7 @@ async def build_reels_video(
             "veryfast",
             "-crf",
             "26",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
+            "-an",
             output_path,
         ]
 
