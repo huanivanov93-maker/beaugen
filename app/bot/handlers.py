@@ -4,13 +4,14 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 
 from app.config import settings
+from app.services.draft_store import cleanup_render_files, delete_draft, get_draft
 from app.services.publisher import publish_draft
 from app.services.trend_watcher import (
-    DRAFTS_STORE,
     create_content_package,
     run_weekly_trend_digest,
     send_draft_for_approval,
 )
+from app.services.video_builder import build_reels_video
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -52,13 +53,13 @@ async def cb_draft_actions(callback: CallbackQuery) -> None:
         return
 
     action, draft_id = callback.data.split(":", 1)
-    draft = DRAFTS_STORE.get(draft_id)
+    draft = await get_draft(draft_id)
     if not draft:
         await callback.answer("Черновик не найден или устарел", show_alert=True)
         return
 
     if action == "reject":
-        DRAFTS_STORE.pop(draft_id, None)
+        await delete_draft(draft_id)
         await callback.answer("Черновик отклонен")
         if callback.message:
             await callback.message.answer(f"Черновик #{draft_id} отклонен и удален.")
@@ -77,14 +78,25 @@ async def cb_draft_actions(callback: CallbackQuery) -> None:
 
     target = "both" if action == "pub_all" else "tg"
     await callback.answer("Публикую...")
-    result_text = await publish_draft(
-        bot=callback.bot,
-        draft=draft,
-        target=target,
-        approver_chat_id=callback.message.chat.id if callback.message else user_id,
-    )
-    if callback.message:
-        await callback.message.answer(result_text)
+
+    temp_video = f"/tmp/renders/reels_{draft_id}_pub.mp4"
+    try:
+        reels = draft.get("reels") if isinstance(draft.get("reels"), dict) else {}
+        scenes = reels.get("scenes", [])
+        if scenes:
+            await build_reels_video(scenes=scenes, video_clips=[], output_path=temp_video)
+            draft["video_path"] = temp_video
+
+        result_text = await publish_draft(
+            bot=callback.bot,
+            draft=draft,
+            target=target,
+            approver_chat_id=callback.message.chat.id if callback.message else user_id,
+        )
+        if callback.message:
+            await callback.message.answer(result_text)
+    finally:
+        cleanup_render_files(temp_video)
 
 
 @router.message(F.text)
