@@ -1,15 +1,13 @@
 import json
 import logging
-import os
 import uuid
 from aiogram import Bot
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.config import settings
-from app.services.draft_store import cleanup_render_files, save_draft
+from app.services.draft_store import save_draft
 from app.services.llm_router import TaskComplexity, generate_with_routing
 from app.services.prompts import BEAUGEN_CONTEXT, REELS_JSON_PROMPT
-from app.services.video_builder import build_reels_video
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +84,8 @@ def approval_keyboard(draft_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Опубликовать ТГ + ИГ", callback_data=f"pub_all:{draft_id}"),
-                InlineKeyboardButton(text="Только в ТГ", callback_data=f"pub_tg:{draft_id}"),
+                InlineKeyboardButton(text="Опубликовать в ТГ", callback_data=f"pub_tg:{draft_id}"),
+                InlineKeyboardButton(text="Сделать Reels", callback_data=f"make_reels:{draft_id}"),
             ],
             [
                 InlineKeyboardButton(text="Переписать", callback_data=f"regen:{draft_id}"),
@@ -102,12 +100,10 @@ async def send_draft_for_approval(
     draft: dict,
     video_clips: list[str] | None = None,
 ) -> None:
+    """Отправляет только текстовый черновик. Reels собирается отдельно по кнопке."""
     draft_id = draft["draft_id"]
     reels = draft.get("reels", {})
-    scenes = reels.get("scenes", [])
-    out_video = f"/tmp/renders/reels_{draft_id}.mp4"
 
-    # Сначала сохраняем черновик и отправляем текст — чтобы утверждение пришло даже если видео упадёт
     await save_draft(draft)
 
     hook_title = reels.get("hook_title", "-")
@@ -115,8 +111,9 @@ async def send_draft_for_approval(
     summary_text = (
         f"Черновик #{draft_id} ({draft['source_type']})\n\n"
         f"Пост для Telegram:\n{draft['tg_post']}\n\n"
-        f"Обложка Reels: {hook_title}\n"
-        f"Описание для Instagram:\n{caption_ig}"
+        f"Концепт Reels: {hook_title}\n"
+        f"Описание для Instagram:\n{caption_ig}\n\n"
+        f"Reels будет собран отдельно (позже на стоковых фото из Supabase)."
     )
 
     for approver_id in settings.approver_ids:
@@ -129,36 +126,7 @@ async def send_draft_for_approval(
         except Exception as exc:
             logger.warning("Failed to send text draft %s to approver %s: %s", draft_id, approver_id, exc)
 
-    # Видео — best-effort, не блокирует основной ответ
-    video_sent = False
-    try:
-        await build_reels_video(
-            scenes=scenes,
-            video_clips=video_clips or [],
-            output_path=out_video,
-        )
-        draft["video_path"] = out_video
-        await save_draft(draft)  # обновляем с video_path
-
-        if os.path.exists(out_video):
-            for approver_id in settings.approver_ids:
-                try:
-                    await bot.send_video(
-                        chat_id=approver_id,
-                        video=FSInputFile(out_video),
-                        caption=f"Собранный Reels #{draft_id}",
-                    )
-                    video_sent = True
-                except Exception as exc:
-                    logger.warning("Failed to send video %s to approver %s: %s", draft_id, approver_id, exc)
-    except Exception as exc:
-        logger.warning("Video build failed for draft %s: %s", draft_id, exc)
-        # Текст уже отправлен, видео просто не придёт
-    finally:
-        cleanup_render_files(out_video)
-
-    if not video_sent:
-        logger.info("Draft %s text sent, video skipped/failed", draft_id)
+    logger.info("Text draft %s sent for approval", draft_id)
 
 
 async def run_weekly_trend_digest(bot: Bot) -> None:
