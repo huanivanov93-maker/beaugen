@@ -1,15 +1,17 @@
 import json
+import logging
 import os
 import uuid
 from aiogram import Bot
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.config import settings
+from app.services.draft_store import cleanup_render_files, save_draft
 from app.services.llm_router import TaskComplexity, generate_with_routing
 from app.services.prompts import BEAUGEN_CONTEXT, REELS_JSON_PROMPT
 from app.services.video_builder import build_reels_video
 
-DRAFTS_STORE: dict[str, dict] = {}
+logger = logging.getLogger(__name__)
 
 
 def _safe_parse_reels_json(raw: str) -> dict:
@@ -101,39 +103,45 @@ async def send_draft_for_approval(
     video_clips: list[str] | None = None,
 ) -> None:
     draft_id = draft["draft_id"]
-    DRAFTS_STORE[draft_id] = draft
-
     reels = draft.get("reels", {})
     scenes = reels.get("scenes", [])
     out_video = f"/tmp/renders/reels_{draft_id}.mp4"
-    await build_reels_video(
-        scenes=scenes,
-        video_clips=video_clips or [],
-        output_path=out_video,
-    )
-    draft["video_path"] = out_video
 
-    hook_title = reels.get("hook_title", "-")
-    caption_ig = reels.get("caption_ig", "-")
-    summary_text = (
-        f"Черновик #{draft_id} ({draft['source_type']})\n\n"
-        f"Пост для Telegram:\n{draft['tg_post']}\n\n"
-        f"Обложка Reels: {hook_title}\n"
-        f"Описание для Instagram:\n{caption_ig}"
-    )
-
-    await bot.send_message(
-        chat_id=settings.APPROVER_CHAT_ID,
-        text=summary_text[:4000],
-        reply_markup=approval_keyboard(draft_id),
-    )
-
-    if os.path.exists(out_video):
-        await bot.send_video(
-            chat_id=settings.APPROVER_CHAT_ID,
-            video=FSInputFile(out_video),
-            caption=f"Собранный Reels #{draft_id}",
+    try:
+        await build_reels_video(
+            scenes=scenes,
+            video_clips=video_clips or [],
+            output_path=out_video,
         )
+        draft["video_path"] = out_video
+        await save_draft(draft)
+
+        hook_title = reels.get("hook_title", "-")
+        caption_ig = reels.get("caption_ig", "-")
+        summary_text = (
+            f"Черновик #{draft_id} ({draft['source_type']})\n\n"
+            f"Пост для Telegram:\n{draft['tg_post']}\n\n"
+            f"Обложка Reels: {hook_title}\n"
+            f"Описание для Instagram:\n{caption_ig}"
+        )
+
+        for approver_id in settings.approver_ids:
+            try:
+                await bot.send_message(
+                    chat_id=approver_id,
+                    text=summary_text[:4000],
+                    reply_markup=approval_keyboard(draft_id),
+                )
+                if os.path.exists(out_video):
+                    await bot.send_video(
+                        chat_id=approver_id,
+                        video=FSInputFile(out_video),
+                        caption=f"Собранный Reels #{draft_id}",
+                    )
+            except Exception as exc:
+                logger.warning("Failed to send draft %s to approver %s: %s", draft_id, approver_id, exc)
+    finally:
+        cleanup_render_files(out_video)
 
 
 async def run_weekly_trend_digest(bot: Bot) -> None:
