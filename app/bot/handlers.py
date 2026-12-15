@@ -139,6 +139,6 @@ async def handle_team_note(message: Message) -> None:
     if not note_text or note_text.startswith("/"):
         return
 
-    await message.answer("Принял заметку, готовлю пост для Telegram...")
+    await message.answer("Принял заметку от врача. Готовлю пост для Telegram (Reels — отдельной кнопкой)...")
     draft = await create_content_package(raw_input=note_text, source_type="team_note")
     await send_draft_for_approval(bot=message.bot, draft=draft)
