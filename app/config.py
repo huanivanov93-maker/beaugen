@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     PROXY_API_KEY: str
     PROXY_BASE_URL: str
 
+    SUPABASE_URL: str = ""
+    SUPABASE_KEY: str = ""
+
     IG_USER_ID: str = ""
     IG_ACCESS_TOKEN: str = ""
     MEDIA_PUBLIC_BASE_URL: str = ""
