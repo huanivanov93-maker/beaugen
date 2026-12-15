@@ -41,7 +41,7 @@ async def cmd_digest(message: Message) -> None:
     await run_weekly_trend_digest(bot=message.bot)
 
 
-@router.callback_query(F.data.startswith(("pub_all:", "pub_tg:", "regen:", "reject:")))
+@router.callback_query(F.data.startswith(("pub_tg:", "make_reels:", "regen:", "reject:")))
 async def cb_draft_actions(callback: CallbackQuery) -> None:
     user_id = callback.from_user.id if callback.from_user else None
     if not _is_approver(user_id):
@@ -76,27 +76,57 @@ async def cb_draft_actions(callback: CallbackQuery) -> None:
         await send_draft_for_approval(bot=callback.bot, draft=new_draft)
         return
 
-    target = "both" if action == "pub_all" else "tg"
-    await callback.answer("Публикую...")
+    if action == "make_reels":
+        await callback.answer("Собираю Reels...")
+        if callback.message:
+            await callback.message.answer(
+                f"Собираю Reels для черновика #{draft_id}...\n"
+                "(Пока без стоковых фото — будет простой фон. "
+                "Когда загрузишь фото в Supabase Storage — подключу их.)"
+            )
 
-    temp_video = f"/tmp/renders/reels_{draft_id}_pub.mp4"
-    try:
         reels = draft.get("reels") if isinstance(draft.get("reels"), dict) else {}
         scenes = reels.get("scenes", [])
-        if scenes:
-            await build_reels_video(scenes=scenes, video_clips=[], output_path=temp_video)
-            draft["video_path"] = temp_video
+        temp_video = f"/tmp/renders/reels_{draft_id}_reels.mp4"
+        try:
+            if scenes:
+                # TODO: подтягивать стоковые фото из Supabase Storage как video_clips
+                await build_reels_video(scenes=scenes, video_clips=[], output_path=temp_video)
+                if callback.message and callback.bot:
+                    from aiogram.types import FSInputFile
+                    import os
+                    if os.path.exists(temp_video):
+                        await callback.bot.send_video(
+                            chat_id=callback.message.chat.id,
+                            video=FSInputFile(temp_video),
+                            caption=f"Reels для черновика #{draft_id}",
+                        )
+            else:
+                if callback.message:
+                    await callback.message.answer("Нет сцен для Reels.")
+        except Exception as exc:
+            logger.warning("Reels build failed for %s: %s", draft_id, exc)
+            if callback.message:
+                await callback.message.answer(f"Не удалось собрать Reels: {exc}")
+        finally:
+            cleanup_render_files(temp_video)
+        return
 
+    # pub_tg
+    await callback.answer("Публикую в Telegram...")
+    try:
         result_text = await publish_draft(
             bot=callback.bot,
             draft=draft,
-            target=target,
+            target="tg",
             approver_chat_id=callback.message.chat.id if callback.message else user_id,
         )
         if callback.message:
             await callback.message.answer(result_text)
-    finally:
-        cleanup_render_files(temp_video)
+    except Exception as exc:
+        logger.warning("Publish failed for %s: %s", draft_id, exc)
+        if callback.message:
+            await callback.message.answer(f"Ошибка публикации: {exc}")
 
 
 @router.message(F.text)
@@ -109,6 +139,6 @@ async def handle_team_note(message: Message) -> None:
     if not note_text or note_text.startswith("/"):
         return
 
-    await message.answer("Принял заметку, готовлю пост для Telegram и Reels...")
+    await message.answer("Принял заметку, готовлю пост для Telegram...")
     draft = await create_content_package(raw_input=note_text, source_type="team_note")
     await send_draft_for_approval(bot=message.bot, draft=draft)
