@@ -107,6 +107,30 @@ async def send_draft_for_approval(
     scenes = reels.get("scenes", [])
     out_video = f"/tmp/renders/reels_{draft_id}.mp4"
 
+    # Сначала сохраняем черновик и отправляем текст — чтобы утверждение пришло даже если видео упадёт
+    await save_draft(draft)
+
+    hook_title = reels.get("hook_title", "-")
+    caption_ig = reels.get("caption_ig", "-")
+    summary_text = (
+        f"Черновик #{draft_id} ({draft['source_type']})\n\n"
+        f"Пост для Telegram:\n{draft['tg_post']}\n\n"
+        f"Обложка Reels: {hook_title}\n"
+        f"Описание для Instagram:\n{caption_ig}"
+    )
+
+    for approver_id in settings.approver_ids:
+        try:
+            await bot.send_message(
+                chat_id=approver_id,
+                text=summary_text[:4000],
+                reply_markup=approval_keyboard(draft_id),
+            )
+        except Exception as exc:
+            logger.warning("Failed to send text draft %s to approver %s: %s", draft_id, approver_id, exc)
+
+    # Видео — best-effort, не блокирует основной ответ
+    video_sent = False
     try:
         await build_reels_video(
             scenes=scenes,
@@ -114,34 +138,27 @@ async def send_draft_for_approval(
             output_path=out_video,
         )
         draft["video_path"] = out_video
-        await save_draft(draft)
+        await save_draft(draft)  # обновляем с video_path
 
-        hook_title = reels.get("hook_title", "-")
-        caption_ig = reels.get("caption_ig", "-")
-        summary_text = (
-            f"Черновик #{draft_id} ({draft['source_type']})\n\n"
-            f"Пост для Telegram:\n{draft['tg_post']}\n\n"
-            f"Обложка Reels: {hook_title}\n"
-            f"Описание для Instagram:\n{caption_ig}"
-        )
-
-        for approver_id in settings.approver_ids:
-            try:
-                await bot.send_message(
-                    chat_id=approver_id,
-                    text=summary_text[:4000],
-                    reply_markup=approval_keyboard(draft_id),
-                )
-                if os.path.exists(out_video):
+        if os.path.exists(out_video):
+            for approver_id in settings.approver_ids:
+                try:
                     await bot.send_video(
                         chat_id=approver_id,
                         video=FSInputFile(out_video),
                         caption=f"Собранный Reels #{draft_id}",
                     )
-            except Exception as exc:
-                logger.warning("Failed to send draft %s to approver %s: %s", draft_id, approver_id, exc)
+                    video_sent = True
+                except Exception as exc:
+                    logger.warning("Failed to send video %s to approver %s: %s", draft_id, approver_id, exc)
+    except Exception as exc:
+        logger.warning("Video build failed for draft %s: %s", draft_id, exc)
+        # Текст уже отправлен, видео просто не придёт
     finally:
         cleanup_render_files(out_video)
+
+    if not video_sent:
+        logger.info("Draft %s text sent, video skipped/failed", draft_id)
 
 
 async def run_weekly_trend_digest(bot: Bot) -> None:
