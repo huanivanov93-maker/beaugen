@@ -1,6 +1,9 @@
 import os
 import subprocess
+import logging
 import edge_tts
+
+logger = logging.getLogger(__name__)
 
 
 def _format_srt_time(seconds: float) -> str:
@@ -53,8 +56,8 @@ async def build_reels_video(
     output_path: str,
 ) -> str:
     """
-    Собирает вертикальный ролик 1080x1920 с субтитрами через ffmpeg.
-    Озвучку через edge-tts подключает при успехе, а при 403/ошибке собирает видео без падения бота.
+    Собирает вертикальный ролик 720x1280 с субтитрами через ffmpeg (меньше памяти).
+    Озвучку через edge-tts подключает при успехе.
     """
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     audio_path = f"{output_path}.mp3"
@@ -71,10 +74,11 @@ async def build_reels_video(
 
     valid_clips = [c for c in video_clips if c and os.path.exists(c)]
     escaped_subs = subs_path.replace(":", "\\:").replace("'", "\\'")
+    # 720x1280 + меньше потоков — чтобы не убивать бесплатный инстанс
     vf_filter = (
-        "scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,"
-        f"subtitles='{escaped_subs}':force_style='FontName=DejaVu Sans,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,Outline=2,Alignment=10'"
+        "scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280,"
+        f"subtitles='{escaped_subs}':force_style='FontName=DejaVu Sans,FontSize=14,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,Outline=1,Alignment=10'"
     )
 
     if valid_clips:
@@ -84,12 +88,13 @@ async def build_reels_video(
                 f.write(f"file '{os.path.abspath(clip)}'\n")
         video_inputs = ["-stream_loop", "-1", "-f", "concat", "-safe", "0", "-i", concat_list]
     else:
-        video_inputs = ["-f", "lavfi", "-i", f"color=c=#1b1719:s=1080x1920:d={total_duration}:r=25"]
+        video_inputs = ["-f", "lavfi", "-i", f"color=c=#1b1719:s=720x1280:d={total_duration}:r=25"]
 
     if has_audio:
         cmd = [
             "ffmpeg",
             "-y",
+            "-threads", "2",
             *video_inputs,
             "-i",
             audio_path,
@@ -100,19 +105,21 @@ async def build_reels_video(
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            "ultrafast",
             "-crf",
-            "26",
+            "28",
+            "-threads", "2",
             "-c:a",
             "aac",
             "-b:a",
-            "128k",
+            "96k",
             output_path,
         ]
     else:
         cmd = [
             "ffmpeg",
             "-y",
+            "-threads", "2",
             *video_inputs,
             "-t",
             str(total_duration),
@@ -121,12 +128,17 @@ async def build_reels_video(
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            "ultrafast",
             "-crf",
-            "26",
+            "28",
+            "-threads", "2",
             "-an",
             output_path,
         ]
 
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True, timeout=90)
+    except Exception as exc:
+        logger.warning("ffmpeg failed: %s", exc)
+        raise
     return output_path
