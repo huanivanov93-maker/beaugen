@@ -35,7 +35,11 @@ async def lifespan(app: FastAPI):
     )
     scheduler.start()
 
-    await asyncio.sleep(2)
+    # Сбрасываем webhook, чтобы избежать Conflict с getUpdates
+    await bot.delete_webhook(drop_pending_updates=True)
+    logger.info("Webhook deleted, starting polling")
+
+    await asyncio.sleep(1)
     polling_task = asyncio.create_task(dp.start_polling(bot, drop_pending_updates=True))
     logger.info("Beaugen SMM Agent started")
 
