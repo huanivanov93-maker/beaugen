@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 
@@ -34,17 +35,18 @@ async def lifespan(app: FastAPI):
     )
     scheduler.start()
 
-    polling_task = asyncio.create_task(dp.start_polling(bot))
+    await asyncio.sleep(2)
+    polling_task = asyncio.create_task(dp.start_polling(bot, drop_pending_updates=True))
     logger.info("Beaugen SMM Agent started")
 
-    yield
-
-    polling_task.cancel()
-    scheduler.shutdown(wait=False)
-    await bot.session.close()
-
-
-app = FastAPI(title="Beaugen SMM Agent", lifespan=lifespan)
+    try:
+        yield
+    finally:
+        polling_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await polling_task
+        scheduler.shutdown(wait=False)
+        await bot.session.close()
 
 
 app = FastAPI(title="Beaugen SMM Agent", lifespan=lifespan)
