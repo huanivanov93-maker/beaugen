@@ -326,14 +326,53 @@ def _collect_urls(obj: Any, found: list[str], depth: int = 0) -> None:
                 _collect_urls(v, found, depth + 1)
 
 
-def _extract_video_url(payload: dict[str, Any]) -> str | None:
+def _resolve_video_url(payload: dict[str, Any], job_id: str) -> str | None:
+    # 1. Прямо смотрим unsigned_urls / signed_urls / urls
+    for list_key in ("unsigned_urls", "signed_urls", "urls"):
+        arr = payload.get(list_key)
+        if isinstance(arr, list):
+            for item in arr:
+                if isinstance(item, str) and item.strip():
+                    raw = item.strip()
+                    if raw.startswith(("http://", "https://")):
+                        return raw
+                    if raw.startswith("/"):
+                        base = PROXY_BASE_URL.rstrip("/")
+                        if base.endswith("/v1") and raw.startswith("/v1/"):
+                            return base[:-3] + raw
+                        return base + raw
+                    return f"{PROXY_BASE_URL}/{raw.lstrip('/')}"
+
+    # 2. Рекурсивный поиск полных URL в остальных полях
     found: list[str] = []
-    _collect_urls(payload, found)
-    for url in found:
-        low = url.lower()
-        if any(ext in low for ext in (".mp4", ".webm", ".mov", "video", "download", "content", "cdn", "storage")):
-            return url
-    return found[0] if found else None
+
+    def _walk(obj: Any, depth: int = 0) -> None:
+        if depth > 6 or obj is None:
+            return
+        if isinstance(obj, str):
+            s = obj.strip()
+            if s.startswith(("http://", "https://")) and not s.rstrip("/").endswith(f"/videos/{job_id}"):
+                found.append(s)
+        elif isinstance(obj, list):
+            for x in obj:
+                _walk(x, depth + 1)
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if k != "polling_url":
+                    _walk(v, depth + 1)
+
+    _walk(payload)
+    for u in found:
+        low = u.lower()
+        if any(t in low for t in ("content", "mp4", "video", "download", "cdn", "storage")):
+            return u
+    if found:
+        return found[0]
+
+    # 3. Запасной стандартный эндпоинт контента задачи
+    if job_id:
+        return f"{PROXY_BASE_URL}/videos/{job_id}/content?index=0"
+    return None
 
 
 async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: int) -> None:
@@ -393,12 +432,11 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
                 f"Ни один формат параметров Seedance не подошёл. Последняя ошибка: {last_err}"
             )
 
-        video_url = _extract_video_url(create_data)
-        job_id = _extract_job_id(create_data)
+        job_id = _extract_job_id(create_data) or ""
+        video_url = _resolve_video_url(create_data, job_id) if _extract_status(create_data) in {"completed", "succeeded", "done", "success"} else None
 
         if not video_url and job_id:
             deadline = time.monotonic() + MAX_POLL_SEC
-            completed_seen = 0
             last_poll_data: dict[str, Any] = {}
 
             while time.monotonic() < deadline:
@@ -411,26 +449,15 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
                 poll_data = poll_resp.json()
                 last_poll_data = poll_data
                 status = _extract_status(poll_data)
-                video_url = _extract_video_url(poll_data)
 
-                if video_url:
-                    break
                 if status in {"failed", "error", "cancelled", "canceled"}:
                     raise RuntimeError(
                         f"Задача Seedance {job_id} завершилась со статусом '{status}': "
                         f"{json.dumps(poll_data, ensure_ascii=False)[:500]}"
                     )
                 if status in {"completed", "succeeded", "done", "success"}:
-                    completed_seen += 1
-                    print(
-                        f"Задача {job_id} имеет статус '{status}', но URL пока не найден. "
-                        f"Ответ: {json.dumps(poll_data, ensure_ascii=False)[:600]}",
-                        flush=True,
-                    )
-                    if completed_seen >= 3:
-                        break
-                    await asyncio.sleep(2.0)
-                    continue
+                    video_url = _resolve_video_url(poll_data, job_id)
+                    break
 
                 print(f"Задача {job_id} в процессе (status={status or 'pending'})...", flush=True)
 
@@ -440,10 +467,19 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
                     f"{json.dumps(last_poll_data or create_data, ensure_ascii=False)[:600]}"
                 )
 
-        async with httpx.AsyncClient(timeout=120.0) as dl_client:
-            dl_resp = await dl_client.get(video_url)
+        # Скачиваем видео: сначала с авторизацией ProxyAPI, при необходимости — без заголовка
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as dl_client:
+            dl_resp = await dl_client.get(video_url, headers={"Authorization": f"Bearer {PROXY_API_KEY}"})
+            if dl_resp.status_code in (401, 403):
+                dl_resp = await dl_client.get(video_url)
             dl_resp.raise_for_status()
-            Path(out_mp4_path).write_bytes(dl_resp.content)
+            content = dl_resp.content
+            if len(content) < 1024:
+                raise RuntimeError(
+                    f"Скачан слишком маленький файл ({len(content)} байт) по URL {video_url}: "
+                    f"{content.decode('utf-8', errors='ignore')[:300]}"
+                )
+            Path(out_mp4_path).write_bytes(content)
 
 
 def normalize_reels_mp4(raw_mp4_path: str, final_mp4_path: str, duration_sec: int) -> None:
