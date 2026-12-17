@@ -8,9 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-import edge_tts
 import httpx
-from playwright.async_api import async_playwright
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
 SUPABASE_KEY = os.environ["SUPABASE_KEY"].strip()
@@ -20,19 +18,14 @@ PROXY_BASE_URL = os.environ.get("PROXY_BASE_URL", "https://api.proxyapi.ru/v1").
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 DRAFT_ID = os.environ["DRAFT_ID"].strip()
 CHAT_ID = os.environ["CHAT_ID"].strip()
-PHOTO_LIMIT = max(int(os.environ.get("PHOTO_COUNT", "40")), 12)
+PHOTO_LIMIT = max(int(os.environ.get("PHOTO_COUNT", "12")), 3)
 
-WIDTH = 1080
-HEIGHT = 1920
-FPS = 24
-
-# Сначала более бюджетные и быстрые модели, затем тяжёлые как fallback
-MODEL_CASCADE = [
-    "deepseek-chat",
-    "google/gemini-3.5-flash-lite",
-    "claude-sonnet-4-6",
-    "claude-opus-4-6",
-]
+SEEDANCE_MODEL = "bytedance/seedance-2.0-mini"
+MAX_DURATION_SEC = 30
+RESOLUTION = "720p"
+ASPECT_RATIO = "9:16"
+POLL_INTERVAL_SEC = 5.0
+MAX_POLL_SEC = 420.0
 
 
 def _log_step(step: str, t0: float) -> None:
@@ -61,7 +54,7 @@ async def fetch_draft(draft_id: str) -> dict[str, Any]:
     return rows[0]
 
 
-async def fetch_photo_catalog(limit: int = 40) -> list[dict[str, Any]]:
+async def fetch_photo_catalog(limit: int = 12) -> list[dict[str, Any]]:
     async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(
             f"{SUPABASE_URL}/rest/v1/stock_media",
@@ -131,7 +124,7 @@ def _extract_scenes(draft: dict[str, Any]) -> list[dict[str, Any]]:
     fallback_text = (
         str(draft.get("tg_post") or "").strip()
         or str(draft.get("raw_input") or "").strip()
-        or "Экспертный разбор ухода и эстетики от Института красоты Beaugen."
+        or "Экспертный разбор ухода и эстетики от клиники Beaugen в 2026 году."
     )
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", fallback_text) if s.strip()]
     if not sentences:
@@ -142,290 +135,264 @@ def _extract_scenes(draft: dict[str, Any]) -> list[dict[str, Any]]:
             "scene_number": i + 1,
             "duration_sec": 4,
             "voiceover": sent,
-            "on_screen_text": sent[:55],
+            "on_screen_text": sent[:50],
             "visual_hint": sent[:80],
         }
         for i, sent in enumerate(sentences[:6])
     ]
 
 
-async def synthesize_voice(scenes: list[dict[str, Any]], audio_path: str) -> float:
-    text = " ".join(
-        str(s.get("voiceover") or "").strip()
-        for s in scenes
-        if str(s.get("voiceover") or "").strip()
-    )
-    if not text:
-        text = "Актуальный разбор эстетики и ухода от Института красоты Beaugen."
-
-    tts_ok = False
-    for voice in ("ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"):
-        for attempt in range(2):
-            try:
-                communicate = edge_tts.Communicate(text, voice=voice, rate="+8%")
-                with open(audio_path, "wb") as f:
-                    async for chunk in communicate.stream():
-                        if chunk["type"] == "audio":
-                            f.write(chunk["data"])
-                if os.path.exists(audio_path) and os.path.getsize(audio_path) > 1024:
-                    print(f"Озвучка готова через edge-tts ({voice})", flush=True)
-                    tts_ok = True
-                    break
-            except Exception as exc:
-                print(f"edge-tts ({voice}, попытка {attempt + 1}) ошибка: {exc}", flush=True)
-                await asyncio.sleep(1.0)
-        if tts_ok:
-            break
-
-    if not tts_ok:
-        from gtts import gTTS
-
-        print("Переключаюсь на резервный gTTS...", flush=True)
-        gTTS(text=text, lang="ru").save(audio_path)
-
-    probe = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            audio_path,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return max(float(probe.stdout.strip()), 6.0)
+def _compute_duration_sec(scenes: list[dict[str, Any]]) -> int:
+    total = 0
+    for s in scenes:
+        try:
+            d = int(round(float(s.get("duration_sec") or 4)))
+        except (TypeError, ValueError):
+            d = 4
+        total += max(d, 2)
+    if total <= 0:
+        total = 20
+    return min(total, MAX_DURATION_SEC)
 
 
-def _clean_html(raw: str) -> str:
-    text = raw.strip()
-    text = re.sub(r"^```(?:html)?\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s*```$", "", text)
-    idx = text.find("<!DOCTYPE")
-    if idx == -1:
-        idx = text.find("<html")
-    if idx > 0:
-        text = text[idx:]
-    return text.strip()
-
-
-async def generate_motion_html(
+def build_viral_seedance_prompt(
     scenes: list[dict[str, Any]],
     photo_catalog: list[dict[str, Any]],
-    total_duration: float,
+    duration_sec: int,
 ) -> str:
-    system_prompt = (
-        "Ты — режиссёр монтажа и моушн-дизайнер виральных коротких видео (Instagram Reels) "
-        "для «Beaugen • Институт красоты» (beaugen.ru).\n"
-        "Сгенерируй ОДИН самодостаточный HTML-файл (встроенный CSS и JS) размером строго 1080x1920 px "
-        "(body { width: 1080px; height: 1920px; margin: 0; overflow: hidden; }).\n\n"
-        "ЖЁСТКИЕ ТРЕБОВАНИЯ:\n"
-        "1. АКТУАЛЬНЫЙ ГОД: Сейчас 2026 год. Никогда не используй 2025 как текущий год.\n"
-        "2. ЦВЕТОВАЯ ГАММА И БРЕНД BEAUGEN (beaugen.ru): Опирайся на фирменную палитру сайта beaugen.ru — "
-        "изумрудно-бирюзовый акцент (#008577 / #006B60), чистый белый (#FFFFFF) и светлые акценты, "
-        "тёмно-графитовый текст (#182221), аккуратный брендинг «Beaugen • Институт красоты» "
-        "(beaugen.ru, Москва, ул. Рябиновая, д. 3, к. 2).\n"
-        "3. ЗАПРЕТ НА ПРЕЗЕНТАЦИИ И СЛАЙДЫ: Никаких статичных слайдов, карточек-презентаций, длинных абзацев "
-        "или списков. Это должен быть быстрый, живой вертикальный монтаж в ритме Reels.\n"
-        "4. ВИРАЛЬНЫЙ МОНТАЖ И РИТМ: Смена визуальных кадров каждые 1.8–2.4 секунды в рамках total_duration_sec. "
-        "Первые 0–2 сек — резкий цепляющий хук (3–5 крупных слов, быстрый вход). "
-        "На экране одновременно максимум 4–6 слов крупным шрифтом, плавное движение камеры "
-        "(Ken Burns / панорамирование / зум) на полноэкранных фото и финальный CTA.\n"
-        "5. ПОДБОР ФОТО ПО СМЫСЛУ: В user_prompt передан photo_catalog (список объектов с url и русскими tags). "
-        "Выбирай только те URL из photo_catalog, чьи tags реально подходят по смыслу к сцене и кадру.\n"
-        "6. СТАБИЛЬНОСТЬ И ЛЁГКИЙ РЕНДЕР: Анимация по window.__REELS_TIME_MS__ и событию reels:tick "
-        "(с fallback на requestAnimationFrame), без тяжёлых blur-фильтров на весь экран и внешних шрифтов.\n"
-        "Верни ТОЛЬКО готовый HTML-код без пояснений и markdown-блоков."
-    )
+    """
+    Собирает режиссёрский промпт с таймингами для Seedance 2.0 Mini:
+    виральный ритм, хук в первые секунды, эстетика Beaugen, 2026 год, без каши из текста.
+    """
+    tags_summary = []
+    for item in photo_catalog[:10]:
+        tags = item.get("tags") or []
+        if tags:
+            tags_summary.append(", ".join(tags[:5]))
+    visual_motifs = "; ".join(tags_summary) if tags_summary else "modern aesthetic clinic, glowing skin care, serene studio lighting"
 
-    user_prompt = json.dumps(
-        {
-            "year": 2026,
-            "brand": "Beaugen • Институт красоты",
-            "website": "beaugen.ru",
-            "address": "г. Москва, ул. Рябиновая, д. 3, к. 2",
-            "palette": {
-                "primary_teal": "#008577",
-                "deep_teal": "#006B60",
-                "white": "#FFFFFF",
-                "ink": "#182221",
-            },
-            "total_duration_sec": round(total_duration, 2),
-            "photo_catalog": photo_catalog,
-            "scenes": scenes,
-        },
-        ensure_ascii=False,
-    )
+    beat_count = max(3, min(6, duration_sec // 5))
+    step = duration_sec / beat_count
+    beats: list[str] = []
 
+    for i in range(beat_count):
+        start_s = round(i * step, 1)
+        end_s = round(min((i + 1) * step, float(duration_sec)), 1)
+        scene = scenes[i] if i < len(scenes) else scenes[-1]
+        hint = (scene.get("visual_hint") or scene.get("voiceover") or "").strip()
+        hint_clean = re.sub(r"\s+", " ", hint)[:110]
+
+        if i == 0:
+            beats.append(
+                f"{start_s}-{end_s}s: Punchy viral hook in a modern luxury aesthetic clinic (Beaugen, 2026). "
+                f"Fast dynamic push-in camera, crisp studio lighting, natural radiant skin texture, "
+                f"high-contrast modern motion energy. Concept: {hint_clean}."
+            )
+        elif i == beat_count - 1:
+            beats.append(
+                f"{start_s}-{end_s}s: Confident resolution and magnetic closing beat with smooth slow-motion pull-back, "
+                f"warm-emerald & clean alabaster aesthetic accents, inviting premium clinic atmosphere. Focus: {hint_clean}."
+            )
+        else:
+            camera_moves = [
+                "snappy whip-pan transition into a close-up detail shot",
+                "smooth tracking glide across sleek skincare textures and clinic ambiance",
+                "dynamic tilt-up with crisp depth of field and soft rim light",
+            ]
+            move = camera_moves[(i - 1) % len(camera_moves)]
+            beats.append(
+                f"{start_s}-{end_s}s: {move.capitalize()} highlighting {hint_clean or visual_motifs}. "
+                f"Keep pacing brisk, engaging, and visually varied."
+            )
+
+    prompt = (
+        f"High-retention vertical viral social media video (9:16, 2026 aesthetic) for Beaugen aesthetic clinic. "
+        f"Style: editorial luxury beauty & medical aesthetics, clean white/ivory and deep emerald-teal (#008577) "
+        f"visual cues, crisp natural lighting, shallow depth of field, zero boring slide-show look. "
+        f"Visual motifs from clinic library: {visual_motifs}. "
+        f"Timed shot list ({duration_sec}s total): " + " ".join(beats) + " "
+        f"Audio direction: subtle modern ambient pulse with crisp tactile sound accents matching cuts and camera motion. "
+        f"Negative constraints: no static presentation slides, no walls of text, no gibberish letters, "
+        f"no watermark, no distorted hands or faces."
+    )
+    return prompt[:1900]
+
+
+def _extract_job_id(payload: dict[str, Any]) -> str | None:
+    for key in ("id", "task_id", "job_id", "request_id", "video_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    data = payload.get("data")
+    if isinstance(data, dict):
+        for key in ("id", "task_id", "job_id", "request_id", "video_id"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _extract_status(payload: dict[str, Any]) -> str:
+    for key in ("status", "state"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    data = payload.get("data")
+    if isinstance(data, dict):
+        for key in ("status", "state"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+    return ""
+
+
+def _extract_video_url(payload: dict[str, Any]) -> str | None:
+    candidates: list[Any] = [
+        payload.get("url"),
+        payload.get("video_url"),
+        payload.get("output_url"),
+        payload.get("download_url"),
+    ]
+    data = payload.get("data")
+    if isinstance(data, dict):
+        candidates.extend(
+            [
+                data.get("url"),
+                data.get("video_url"),
+                data.get("output_url"),
+                data.get("download_url"),
+            ]
+        )
+        output = data.get("output")
+        if isinstance(output, dict):
+            candidates.extend([output.get("url"), output.get("video_url")])
+        elif isinstance(output, list) and output:
+            first = output[0]
+            if isinstance(first, str):
+                candidates.append(first)
+            elif isinstance(first, dict):
+                candidates.extend([first.get("url"), first.get("video_url")])
+
+    output_top = payload.get("output")
+    if isinstance(output_top, dict):
+        candidates.extend([output_top.get("url"), output_top.get("video_url")])
+    elif isinstance(output_top, list) and output_top:
+        first = output_top[0]
+        if isinstance(first, str):
+            candidates.append(first)
+        elif isinstance(first, dict):
+            candidates.extend([first.get("url"), first.get("video_url")])
+
+    for c in candidates:
+        if isinstance(c, str) and c.startswith(("http://", "https://")):
+            return c.strip()
+    return None
+
+
+async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: int) -> None:
     headers = {
         "Authorization": f"Bearer {PROXY_API_KEY}",
         "Content-Type": "application/json",
     }
+    body: dict[str, Any] = {
+        "model": SEEDANCE_MODEL,
+        "prompt": prompt,
+        "duration": duration_sec,
+        "resolution": RESOLUTION,
+        "aspect_ratio": ASPECT_RATIO,
+        "generate_audio": True,
+    }
 
-    last_error: Exception | None = None
-    async with httpx.AsyncClient(timeout=75.0) as client:
-        for model in MODEL_CASCADE:
-            try:
-                print(f"Генерирую motion HTML через модель: {model}", flush=True)
-                resp = await client.post(
-                    f"{PROXY_BASE_URL}/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "temperature": 0.7,
-                        "max_tokens": 6000,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"]
-                html = _clean_html(content)
-                if "<html" in html.lower() or "<body" in html.lower() or "<div" in html.lower():
-                    return html
-                raise ValueError("Ответ модели не похож на валидный HTML")
-            except httpx.HTTPStatusError as exc:
-                last_error = exc
-                body = exc.response.text[:300] if exc.response is not None else ""
-                print(f"Модель {model} не сработала: {exc} | {body}", flush=True)
-            except Exception as exc:
-                last_error = exc
-                print(f"Модель {model} не сработала: {exc}", flush=True)
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        print(f"Отправляю задачу в {SEEDANCE_MODEL} ({duration_sec}s, {RESOLUTION}, {ASPECT_RATIO}, audio=True)...", flush=True)
+        resp = await client.post(f"{PROXY_BASE_URL}/videos", headers=headers, json=body)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Ошибка создания задачи Seedance ({resp.status_code}): {resp.text[:500]}")
 
-    raise RuntimeError(f"Ни одна модель из MODEL_CASCADE не вернула валидный HTML: {last_error}")
+        create_data = resp.json()
+        video_url = _extract_video_url(create_data)
+        job_id = _extract_job_id(create_data)
+
+        if not video_url and job_id:
+            deadline = time.monotonic() + MAX_POLL_SEC
+            while time.monotonic() < deadline:
+                await asyncio.sleep(POLL_INTERVAL_SEC)
+                poll_resp = await client.get(f"{PROXY_BASE_URL}/videos/{job_id}", headers=headers)
+                if poll_resp.status_code >= 400:
+                    raise RuntimeError(f"Ошибка опроса задачи {job_id} ({poll_resp.status_code}): {poll_resp.text[:400]}")
+                poll_data = poll_resp.json()
+                status = _extract_status(poll_data)
+                video_url = _extract_video_url(poll_data)
+
+                if video_url:
+                    break
+                if status in {"failed", "error", "cancelled", "canceled"}:
+                    raise RuntimeError(f"Задача Seedance {job_id} завершилась со статусом '{status}': {json.dumps(poll_data, ensure_ascii=False)[:400]}")
+                print(f"Задача {job_id} в процессе (status={status or 'pending'})...", flush=True)
+
+        if not video_url:
+            raise RuntimeError(f"Не удалось получить ссылку на видео из ответа Seedance: {json.dumps(create_data, ensure_ascii=False)[:500]}")
+
+        async with httpx.AsyncClient(timeout=120.0) as dl_client:
+            dl_resp = await dl_client.get(video_url)
+            dl_resp.raise_for_status()
+            Path(out_mp4_path).write_bytes(dl_resp.content)
 
 
-async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec: float) -> None:
-    total_frames = max(int(duration_sec * FPS), FPS * 6)
-    frame_interval = 1.0 / FPS
-
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu-sandbox",
-                "--headless=new",
-            ],
-        )
-        page = await browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
-        page.set_default_timeout(15000)
-
-        await page.goto(Path(html_path).resolve().as_uri(), wait_until="domcontentloaded", timeout=20000)
-        await page.evaluate(
-            """async () => {
-                const imgs = Array.from(document.querySelectorAll('img'));
-                await Promise.all(imgs.map((img) => {
-                    if (img.complete) return Promise.resolve();
-                    return new Promise((resolve) => {
-                        const timer = setTimeout(resolve, 2000);
-                        img.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
-                        img.addEventListener('error', () => { clearTimeout(timer); resolve(); }, { once: true });
-                    });
-                }));
-            }"""
-        )
-
-        ffmpeg_proc = subprocess.Popen(
+def normalize_reels_mp4(raw_mp4_path: str, final_mp4_path: str, duration_sec: int) -> None:
+    """
+    Приводит скачанный MP4 к строгому лимиту до 30 сек и нормализует дорожку со звуком.
+    """
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        raw_mp4_path,
+        "-t",
+        str(min(duration_sec, MAX_DURATION_SEC)),
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-movflags",
+        "+faststart",
+        final_mp4_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        # Fallback на перекодирование, если контейнер/аудиопоток нестандартные
+        subprocess.run(
             [
                 "ffmpeg",
                 "-y",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "mjpeg",
-                "-r",
-                str(FPS),
                 "-i",
-                "-",
+                raw_mp4_path,
+                "-t",
+                str(min(duration_sec, MAX_DURATION_SEC)),
+                "-vf",
+                "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
                 "yuv420p",
-                "-r",
-                str(FPS),
                 "-crf",
-                "23",
+                "22",
                 "-preset",
-                "ultrafast",
-                raw_video_path,
+                "fast",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-movflags",
+                "+faststart",
+                final_mp4_path,
             ],
-            stdin=subprocess.PIPE,
+            check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-
-        last_good_jpg: bytes | None = None
-        try:
-            for frame_idx in range(total_frames):
-                elapsed_ms = frame_idx * frame_interval * 1000.0
-                await page.evaluate(
-                    """(tMs) => {
-                        window.__REELS_TIME_MS__ = tMs;
-                        window.dispatchEvent(new CustomEvent('reels:tick', { detail: { elapsedMs: tMs } }));
-                    }""",
-                    elapsed_ms,
-                )
-
-                jpg_bytes: bytes | None = None
-                for _attempt in range(2):
-                    try:
-                        jpg_bytes = await page.screenshot(type="jpeg", quality=80, timeout=10000)
-                        last_good_jpg = jpg_bytes
-                        break
-                    except Exception:
-                        await asyncio.sleep(0.2)
-
-                if jpg_bytes is None:
-                    jpg_bytes = last_good_jpg
-
-                if jpg_bytes and ffmpeg_proc.stdin:
-                    try:
-                        ffmpeg_proc.stdin.write(jpg_bytes)
-                    except BrokenPipeError:
-                        break
-        finally:
-            _, stderr_data = ffmpeg_proc.communicate(timeout=120)
-            await browser.close()
-
-        if ffmpeg_proc.returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg завершился с ошибкой ({ffmpeg_proc.returncode}): "
-                f"{stderr_data.decode('utf-8', errors='ignore')[-500:]}"
-            )
-
-
-def mux_audio_and_video(raw_video_path: str, audio_path: str, final_video_path: str) -> None:
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            raw_video_path,
-            "-i",
-            audio_path,
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-shortest",
-            final_video_path,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
 
 
 async def send_telegram_video(video_path: str, caption: str) -> None:
@@ -452,30 +419,28 @@ async def main() -> None:
         draft = await fetch_draft(DRAFT_ID)
         scenes = _extract_scenes(draft)
         photo_catalog = await fetch_photo_catalog(PHOTO_LIMIT)
-        _log_step(f"Загружен черновик ({len(scenes)} сцен) и каталог ({len(photo_catalog)} фото)", t0)
+        duration_sec = _compute_duration_sec(scenes)
+        _log_step(f"Черновик #{DRAFT_ID}: {len(scenes)} сцен, лимит длительности {duration_sec}s (max {MAX_DURATION_SEC}s)", t0)
+
+        prompt = build_viral_seedance_prompt(scenes, photo_catalog, duration_sec)
+        _log_step("Сформирован виральный промпт для Seedance 2.0 Mini", t0)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
-            audio_path = str(tmp / "voice.mp3")
-            html_path = str(tmp / "motion.html")
-            raw_video_path = str(tmp / "raw.mp4")
-            final_video_path = str(tmp / f"reels_{DRAFT_ID}.mp4")
+            raw_mp4 = str(tmp / "raw_seedance.mp4")
+            final_mp4 = str(tmp / f"reels_{DRAFT_ID}.mp4")
 
-            duration_sec = await synthesize_voice(scenes, audio_path)
-            _log_step(f"Озвучка готова ({duration_sec:.1f}s)", t0)
+            await generate_seedance_video(prompt, raw_mp4, duration_sec)
+            _log_step("Видео скачано из Seedance 2.0 Mini", t0)
 
-            html = await generate_motion_html(scenes, photo_catalog, duration_sec)
-            Path(html_path).write_text(html, encoding="utf-8")
-            _log_step("HTML сгенерирован", t0)
+            normalize_reels_mp4(raw_mp4, final_mp4, duration_sec)
+            _log_step("Видео нормализовано (до 30s, 720p, 9:16, со звуком)", t0)
 
-            await record_html_to_video(html_path, raw_video_path, duration_sec)
-            _log_step("Кадры записаны в видео", t0)
-
-            mux_audio_and_video(raw_video_path, audio_path, final_video_path)
-            _log_step("Аудио и видео сведены", t0)
-
-            await send_telegram_video(final_video_path, f"Beaugen Reels • Черновик #{DRAFT_ID}")
-            _log_step(f"Видео отправлено в чат {CHAT_ID}", t0)
+            await send_telegram_video(
+                final_mp4,
+                f"Beaugen Reels • #{DRAFT_ID} • Seedance 2.0 Mini (720p, 9:16, {duration_sec}s)",
+            )
+            _log_step(f"Готовый Reels отправлен в чат {CHAT_ID}", t0)
     except Exception as exc:
         err_text = f"Ошибка сборки AI Reels #{DRAFT_ID}: {exc}"
         print(err_text, flush=True)
