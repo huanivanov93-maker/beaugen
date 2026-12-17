@@ -66,15 +66,40 @@ async def fetch_photo_urls(limit: int) -> list[str]:
 
 
 async def synthesize_voice(scenes: list[dict], audio_path: str) -> float:
-    text = " ".join(str(s.get("voiceover", "")).strip() for s in scenes if str(s.get("voiceover", "")).strip())
+    text = " ".join(
+        str(s.get("voiceover", "")).strip()
+        for s in scenes
+        if str(s.get("voiceover", "")).strip()
+    )
     if not text:
         text = "Подробный разбор ухода за кожей от клиники Beaugen."
 
-    communicate = edge_tts.Communicate(text, voice="ru-RU-SvetlanaNeural", rate="+5%")
-    with open(audio_path, "wb") as f:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
+    # 1. Пробуем edge-tts (два голоса, по 2 попытки на случай временного 1006)
+    tts_ok = False
+    for voice in ("ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"):
+        for attempt in range(2):
+            try:
+                communicate = edge_tts.Communicate(text, voice=voice, rate="+5%")
+                with open(audio_path, "wb") as f:
+                    async for chunk in communicate.stream():
+                        if chunk["type"] == "audio":
+                            f.write(chunk["data"])
+                if os.path.exists(audio_path) and os.path.getsize(audio_path) > 1024:
+                    print(f"Озвучка создана через edge-tts ({voice})")
+                    tts_ok = True
+                    break
+            except Exception as exc:
+                print(f"edge-tts ({voice}, попытка {attempt + 1}) не сработал: {exc}")
+                await asyncio.sleep(1.5)
+        if tts_ok:
+            break
+
+    # 2. Резервный вариант: gTTS (работает по HTTP, без WebSocket)
+    if not tts_ok:
+        from gtts import gTTS
+
+        print("Переключаюсь на резервный gTTS...")
+        gTTS(text=text, lang="ru").save(audio_path)
 
     # Узнаём точную длительность аудио через ffprobe
     res = subprocess.run(
