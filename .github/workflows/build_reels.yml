@@ -35,6 +35,7 @@ jobs:
 
       - name: Install Python deps & Playwright Chromium
         run: |
+          pip install --no-cache-dir httpx edge-tts gTTS playwright
           pip install --no-cache-dir httpx edge-tts playwright
           playwright install chromium
           playwright install-deps chromium
