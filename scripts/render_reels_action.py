@@ -289,6 +289,53 @@ def _extract_video_url(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _collect_urls(obj: Any, found: list[str], depth: int = 0) -> None:
+    if depth > 6 or obj is None:
+        return
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s.startswith(("http://", "https://")) and "/videos/" not in s.rstrip("/"):
+            found.append(s)
+        return
+    if isinstance(obj, list):
+        for item in obj:
+            _collect_urls(item, found, depth + 1)
+        return
+    if isinstance(obj, dict):
+        priority_keys = (
+            "url",
+            "video_url",
+            "download_url",
+            "output_url",
+            "file_url",
+            "content_url",
+            "media_url",
+            "mp4_url",
+            "video",
+            "result",
+            "output",
+            "data",
+            "assets",
+            "files",
+        )
+        for k in priority_keys:
+            if k in obj:
+                _collect_urls(obj[k], found, depth + 1)
+        for k, v in obj.items():
+            if k not in priority_keys and k != "polling_url":
+                _collect_urls(v, found, depth + 1)
+
+
+def _extract_video_url(payload: dict[str, Any]) -> str | None:
+    found: list[str] = []
+    _collect_urls(payload, found)
+    for url in found:
+        low = url.lower()
+        if any(ext in low for ext in (".mp4", ".webm", ".mov", "video", "download", "content", "cdn", "storage")):
+            return url
+    return found[0] if found else None
+
+
 async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: int) -> None:
     headers = {
         "Authorization": f"Bearer {PROXY_API_KEY}",
@@ -351,6 +398,9 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
 
         if not video_url and job_id:
             deadline = time.monotonic() + MAX_POLL_SEC
+            completed_seen = 0
+            last_poll_data: dict[str, Any] = {}
+
             while time.monotonic() < deadline:
                 await asyncio.sleep(POLL_INTERVAL_SEC)
                 poll_resp = await client.get(f"{PROXY_BASE_URL}/videos/{job_id}", headers=headers)
@@ -359,6 +409,7 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
                         f"Ошибка опроса задачи {job_id} ({poll_resp.status_code}): {poll_resp.text[:400]}"
                     )
                 poll_data = poll_resp.json()
+                last_poll_data = poll_data
                 status = _extract_status(poll_data)
                 video_url = _extract_video_url(poll_data)
 
@@ -367,15 +418,27 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
                 if status in {"failed", "error", "cancelled", "canceled"}:
                     raise RuntimeError(
                         f"Задача Seedance {job_id} завершилась со статусом '{status}': "
-                        f"{json.dumps(poll_data, ensure_ascii=False)[:400]}"
+                        f"{json.dumps(poll_data, ensure_ascii=False)[:500]}"
                     )
+                if status in {"completed", "succeeded", "done", "success"}:
+                    completed_seen += 1
+                    print(
+                        f"Задача {job_id} имеет статус '{status}', но URL пока не найден. "
+                        f"Ответ: {json.dumps(poll_data, ensure_ascii=False)[:600]}",
+                        flush=True,
+                    )
+                    if completed_seen >= 3:
+                        break
+                    await asyncio.sleep(2.0)
+                    continue
+
                 print(f"Задача {job_id} в процессе (status={status or 'pending'})...", flush=True)
 
-        if not video_url:
-            raise RuntimeError(
-                f"Не удалось получить ссылку на видео из ответа Seedance: "
-                f"{json.dumps(create_data, ensure_ascii=False)[:500]}"
-            )
+            if not video_url:
+                raise RuntimeError(
+                    f"Не удалось получить ссылку на видео из ответа Seedance ({job_id}): "
+                    f"{json.dumps(last_poll_data or create_data, ensure_ascii=False)[:600]}"
+                )
 
         async with httpx.AsyncClient(timeout=120.0) as dl_client:
             dl_resp = await dl_client.get(video_url)
