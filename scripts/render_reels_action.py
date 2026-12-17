@@ -155,13 +155,13 @@ def _compute_duration_sec(scenes: list[dict[str, Any]]) -> int:
     return min(total, MAX_DURATION_SEC)
 
 
-def build_viral_seedance_prompt(
+def build_viral_dance_prompt(
     scenes: list[dict[str, Any]],
     photo_catalog: list[dict[str, Any]],
     duration_sec: int,
 ) -> str:
     """
-    Собирает режиссёрский промпт с таймингами для Seedance 2.0 Mini:
+    Собирает режиссёрский промпт с таймингами для dance 2.0 Mini:
     виральный ритм, хук в первые секунды, эстетика Beaugen, 2026 год, без каши из текста.
     """
     tags_summary = []
@@ -294,14 +294,86 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
         "Authorization": f"Bearer {PROXY_API_KEY}",
         "Content-Type": "application/json",
     }
-    body: dict[str, Any] = {
-        "model": SEEDANCE_MODEL,
-        "prompt": prompt,
-        "duration": duration_sec,
-        "resolution": RESOLUTION,
-        "aspect_ratio": ASPECT_RATIO,
-        "generate_audio": True,
-    }
+
+    safe_duration = min(max(int(duration_sec), 5), 10)
+    candidate_bodies: list[dict[str, Any]] = [
+        {
+            "model": SEEDANCE_MODEL,
+            "prompt": prompt,
+            "duration": safe_duration,
+            "resolution": RESOLUTION,
+            "aspect_ratio": ASPECT_RATIO,
+            "generate_audio": True,
+        },
+        {
+            "model": SEEDANCE_MODEL,
+            "prompt": prompt,
+            "duration": safe_duration,
+            "aspect_ratio": ASPECT_RATIO,
+        },
+        {
+            "model": SEEDANCE_MODEL,
+            "prompt": prompt,
+            "seconds": str(safe_duration),
+            "size": "720x1280",
+        },
+        {
+            "model": SEEDANCE_MODEL,
+            "prompt": prompt,
+        },
+    ]
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        create_data: dict[str, Any] | None = None
+        last_err = ""
+
+        for idx, body in enumerate(candidate_bodies, start=1):
+            print(f"Пробую вариант запроса Seedance #{idx}: {list(body.keys())} (dur={safe_duration}s)...", flush=True)
+            resp = await client.post(f"{PROXY_BASE_URL}/videos", headers=headers, json=body)
+            if resp.status_code < 400:
+                create_data = resp.json()
+                break
+            last_err = f"({resp.status_code}): {resp.text[:400]}"
+            print(f"Вариант #{idx} отклонён: {last_err}", flush=True)
+            if resp.status_code not in (400, 422):
+                raise RuntimeError(f"Ошибка создания задачи Seedance {last_err}")
+
+        if create_data is None:
+            raise RuntimeError(f"Ни один формат параметров Seedance не подошёл. Последняя ошибка: {last_err}")
+
+        video_url = _extract_video_url(create_data)
+        job_id = _extract_job_id(create_data)
+
+        if not video_url and job_id:
+            deadline = time.monotonic() + MAX_POLL_SEC
+            while time.monotonic() < deadline:
+                await asyncio.sleep(POLL_INTERVAL_SEC)
+                poll_resp = await client.get(f"{PROXY_BASE_URL}/videos/{job_id}", headers=headers)
+                if poll_resp.status_code >= 400:
+                    raise RuntimeError(f"Ошибка опроса задачи {job_id} ({poll_resp.status_code}): {poll_resp.text[:400]}")
+                poll_data = poll_resp.json()
+                status = _extract_status(poll_data)
+                video_url = _extract_video_url(poll_data)
+
+                if video_url:
+                    break
+                if status in {"failed", "error", "cancelled", "canceled"}:
+                    raise RuntimeError(
+                        f"Задача Seedance {job_id} завершилась со статусом '{status}': "
+                        f"{json.dumps(poll_data, ensure_ascii=False)[:400]}"
+                    )
+                print(f"Задача {job_id} в процессе (status={status or 'pending'})...", flush=True)
+
+        if not video_url:
+            raise RuntimeError(
+                f"Не удалось получить ссылку на видео из ответа Seedance: "
+                f"{json.dumps(create_data, ensure_ascii=False)[:500]}"
+            )
+
+        async with httpx.AsyncClient(timeout=120.0) as dl_client:
+            dl_resp = await dl_client.get(video_url)
+            dl_resp.raise_for_status()
+            Path(out_mp4_path).write_bytes(dl_resp.content)
 
     async with httpx.AsyncClient(timeout=60.0) as client:
         print(f"Отправляю задачу в {SEEDANCE_MODEL} ({duration_sec}s, {RESOLUTION}, {ASPECT_RATIO}, audio=True)...", flush=True)
