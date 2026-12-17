@@ -712,7 +712,7 @@ def compose_final_reels(
     final_mp4_path: str,
     target_duration_sec: float,
 ) -> None:
-    dur = min(max(float(target_duration_sec), 5.0), float(MAX_DURATION_SEC))
+    dur = round(min(max(float(target_duration_sec), 5.0), float(MAX_DURATION_SEC)), 2)
 
     sub_texts = [
         str(s.get("on_screen_text") or s.get("voiceover") or "").strip()
@@ -722,9 +722,12 @@ def compose_final_reels(
     if not sub_texts:
         sub_texts = ["Beaugen • Институт красоты"]
 
-    max_blocks = min(len(sub_texts), max(2, int(dur // 4)))
+    max_blocks = min(len(sub_texts), max(2, int(dur // 3)))
     selected_subs = sub_texts[:max_blocks]
-    seg_dur = dur / len(selected_subs)
+
+    # Распределяем тайминги субтитров пропорционально длине каждой реплики
+    weights = [max(len(t), 8) for t in selected_subs]
+    total_w = sum(weights)
 
     font_path = _find_cyrillic_font()
     font_arg = f":fontfile='{_escape_drawtext(font_path)}'" if font_path else ""
@@ -738,9 +741,15 @@ def compose_final_reels(
     box_y = 854 - box_h - 95
     vf_parts.append(f"drawbox=x=24:y={box_y}:w=432:h={box_h}:color=0x182221@0.70:t=fill")
 
-    for idx, raw_line in enumerate(selected_subs):
-        t0 = round(idx * seg_dur, 2)
-        t1 = round((idx + 1) * seg_dur, 2) if idx < len(selected_subs) - 1 else round(dur, 2)
+    cur_t = 0.0
+    for idx, (raw_line, w) in enumerate(zip(selected_subs, weights)):
+        t0 = round(cur_t, 2)
+        if idx == len(selected_subs) - 1:
+            t1 = dur
+        else:
+            cur_t += dur * (w / total_w)
+            t1 = round(min(cur_t, dur), 2)
+
         wrapped = _wrap_cyrillic_lines(raw_line, max_chars=24, max_lines=3)
         for line_i, line_str in enumerate(wrapped):
             y_pos = box_y + 18 + line_i * 42
@@ -752,75 +761,39 @@ def compose_final_reels(
 
     vf_chain = ",".join(vf_parts)
 
-    if _has_stream(raw_mp4_path, "a"):
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-stream_loop",
-            "-1",
-            "-i",
-            raw_mp4_path,
-            "-i",
-            audio_path,
-            "-filter_complex",
-            f"[0:v]{vf_chain}[v];[0:a]volume=0.15[va];[1:a]volume=1.0[aa];[va][aa]amix=inputs=2:duration=shortest[a]",
-            "-map",
-            "[v]",
-            "-map",
-            "[a]",
-            "-t",
-            str(dur),
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "24",
-            "-preset",
-            "fast",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            final_mp4_path,
-        ]
-    else:
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-stream_loop",
-            "-1",
-            "-i",
-            raw_mp4_path,
-            "-i",
-            audio_path,
-            "-vf",
-            vf_chain,
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-            "-t",
-            str(dur),
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "24",
-            "-preset",
-            "fast",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-shortest",
-            "-movflags",
-            "+faststart",
-            final_mp4_path,
-        ]
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-stream_loop",
+        "-1",
+        "-i",
+        raw_mp4_path,
+        "-i",
+        audio_path,
+        "-filter_complex",
+        f"[0:v]{vf_chain}[v];[1:a]aresample=44100,apad[a]",
+        "-map",
+        "[v]",
+        "-map",
+        "[a]",
+        "-t",
+        str(dur),
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        "24",
+        "-preset",
+        "fast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        final_mp4_path,
+    ]
 
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
