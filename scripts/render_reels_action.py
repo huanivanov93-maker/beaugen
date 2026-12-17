@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import re
@@ -28,8 +29,8 @@ USE_DEEPSEEK_DIRECTOR = os.environ.get("USE_DEEPSEEK_DIRECTOR", "1").strip() == 
 # Видео: тестовый режим 480p (480x854, 9:16)
 PRIMARY_VIDEO_MODEL = os.environ.get("SEEDANCE_MODEL", "bytedance/seedance-2.0-mini").strip()
 MAX_DURATION_SEC = 30
-AI_CLIP_SEC = max(min(int(os.environ.get("AI_CLIP_SEC", "5")), 10), 3)
-MAX_AI_CLIPS = max(int(os.environ.get("MAX_AI_CLIPS", "4")), 0)
+AI_CLIP_SEC = max(min(int(os.environ.get("AI_CLIP_SEC", "4")), 10), 3)
+MAX_AI_CLIPS = max(int(os.environ.get("MAX_AI_CLIPS", "6")), 0)
 
 RESOLUTION = "480p"
 WIDTH, HEIGHT = 480, 854
@@ -38,12 +39,12 @@ ASPECT_RATIO = "9:16"
 POLL_INTERVAL_SEC = 5.0
 MAX_POLL_SEC = 360.0
 
-# Озвучка: fish-audio/drama-3 через ProxyAPI + резерв на edge-tts / gTTS
+# Озвучка: женский голос coral (fish-audio/drama-3 через ProxyAPI + резерв edge-tts / gTTS)
 TTS_MODEL = os.environ.get("TTS_MODEL", "fish-audio/drama-3").strip()
-TTS_VOICE = os.environ.get("TTS_VOICE", "alloy").strip()
+TTS_VOICE = os.environ.get("TTS_VOICE", "coral").strip()
 TTS_STYLE_PREFIX = os.environ.get(
     "TTS_STYLE_PREFIX",
-    "[warm, crisp, engaging aesthetic clinic expert, natural pacing]",
+    "[soft, warm, confident female voice, aesthetic beauty clinic expert, natural pacing]",
 ).strip()
 
 
@@ -150,7 +151,7 @@ def _fallback_scenes_from_draft(draft: dict[str, Any], photo_catalog: list[dict[
     raw_scenes = reels.get("scenes")
     scenes: list[dict[str, Any]] = []
     if isinstance(raw_scenes, list) and raw_scenes:
-        for idx, item in enumerate(raw_scenes[:6], start=1):
+        for idx, item in enumerate(raw_scenes[:8], start=1):
             if not isinstance(item, dict):
                 continue
             vo = _strip_style_tags(str(item.get("voiceover") or "").strip())
@@ -181,17 +182,16 @@ def _fallback_scenes_from_draft(draft: dict[str, Any], photo_catalog: list[dict[
     if not parts:
         parts = [source_text]
 
-    # Дробим на короткие динамичные биты (до 6 штук), чтобы удерживать внимание в ленте
     short_beats: list[str] = []
     for p in parts:
         words = p.split()
-        if len(words) > 14:
+        if len(words) > 12:
             mid = len(words) // 2
             short_beats.append(" ".join(words[:mid]))
             short_beats.append(" ".join(words[mid:]))
         else:
             short_beats.append(p)
-        if len(short_beats) >= 6:
+        if len(short_beats) >= 8:
             break
 
     moves = [
@@ -201,7 +201,7 @@ def _fallback_scenes_from_draft(draft: dict[str, Any], photo_catalog: list[dict[
         "confident close-up zoom with gentle natural movement",
     ]
     result: list[dict[str, Any]] = []
-    for idx, beat in enumerate(short_beats[:6], start=1):
+    for idx, beat in enumerate(short_beats[:8], start=1):
         photo = photo_catalog[(idx - 1) % len(photo_catalog)] if photo_catalog else {}
         result.append(
             {
@@ -221,11 +221,6 @@ async def build_director_script_with_deepseek(
     draft: dict[str, Any],
     photo_catalog: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """
-    DeepSeek перерабатывает пост канала в динамичный сценарий для Seedance:
-    хук в начале, быстрая смена кадров (СДВГ-ритм для удержания), привязка к фото из stock_media,
-    пролёты камеры и живая речь людей на фото (если в сцене есть человек).
-    """
     fallback = _fallback_scenes_from_draft(draft, photo_catalog)
     if not USE_DEEPSEEK_DIRECTOR or not PROXY_API_KEY or not DEEPSEEK_MODEL:
         return fallback
@@ -242,20 +237,17 @@ async def build_director_script_with_deepseek(
             "tags": p.get("tags", [])[:8],
             "url": p.get("url"),
         }
-        for i, p in enumerate(photo_catalog[:16])
+        for i, p in enumerate(photo_catalog[:20])
     ]
 
     system_prompt = (
-        "Ты — режиссёр виральных вертикальных роликов (Reels/Shorts, 9:16) для клиники эстетики и косметологии Beaugen. "
-        "Твоя задача: переработать пост из канала в цепляющий сценарий до 25-30 секунд с лёгким 'СДВГ-ритмом' "
-        "(острый хук в 1-й сцене, короткие ёмкие реплики по 1-2 предложения, смена планов каждые ~3-5 секунд, "
-        "чтобы зритель не пролистывал ленту). "
-        "Важно: сценарий должен опираться на реальные фотографии из каталога stock_media. "
-        "Если в выбранном фото есть человек/специалист/пациент — укажи has_person=true и опиши в motion_prompt "
-        "живую естественную мимику, взгляд и артикуляцию речи ('speaking naturally with subtle expressive facial motion'). "
-        "Если на фото интерьер/детали — опиши плавный кинематографичный пролёт камеры (dolly, pan, parallax, light movement) "
-        "строго в рамках этого интерьера, не выдумывая посторонних зданий. "
-        "Верни ТОЛЬКО валидный JSON вида:\n"
+        "Ты — режиссёр виральных вертикальных роликов (Reels/Shorts, 9:16) для клиники эстетики Beaugen. "
+        "Переработай пост в динамичный сценарий из 7-8 коротких сцен (итого ~22-30 секунд, каждая сцена 2.5-4 секунды, "
+        "лёгкий СДВГ-ритм: сильный хук в 1-й сцене, частая смена ракурсов и фото). "
+        "КАЖДАЯ сцена обязана использовать реальное фото из каталога stock_media по photo_index. "
+        "Если на фото есть человек — ставь has_person=true, описывай естественную живую мимику, взгляд в камеру и спокойную речь. "
+        "Если на фото интерьер/детали — ставь has_person=false и описывай плавный кинематографичный пролёт камеры строго внутри этого фото. "
+        "Верни ТОЛЬКО валидный JSON:\n"
         '{"scenes":[{"photo_index":0,"has_person":false,"camera_move":"...","motion_prompt":"...","voiceover":"...","subtitle":"..."}]}'
     )
 
@@ -296,7 +288,7 @@ async def build_director_script_with_deepseek(
                 return fallback
 
             built: list[dict[str, Any]] = []
-            for idx, sc in enumerate(raw_scenes[:6], start=1):
+            for idx, sc in enumerate(raw_scenes[:8], start=1):
                 if not isinstance(sc, dict):
                     continue
                 vo = _strip_style_tags(str(sc.get("voiceover") or "").strip())
@@ -455,6 +447,27 @@ def _resolve_video_url(payload: dict[str, Any], job_id: str) -> str | None:
     return None
 
 
+def prepare_vertical_photo_and_b64(src_img_path: str, out_jpg_path: str) -> str:
+    """
+    Приводит НАШЕ реальное фото к строгому 9:16 (480x854), чтобы Seedance не дорисовывал
+    чужие стены/интерьеры по краям, и возвращает base64 data URI для прямой передачи в API.
+    """
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", src_img_path,
+            "-vf", f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT}",
+            "-q:v", "2",
+            out_jpg_path,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    b64 = base64.b64encode(Path(out_jpg_path).read_bytes()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
 def _build_seedance_film_prompt(scene: dict[str, Any], clip_sec: int) -> str:
     camera_move = scene.get("camera_move") or "smooth dolly push-in with subtle parallax"
     motion_prompt = scene.get("motion_prompt") or "Luxury aesthetic clinic scene with natural motion."
@@ -473,9 +486,13 @@ def _build_seedance_film_prompt(scene: dict[str, Any], clip_sec: int) -> str:
     )[:1850]
 
 
-async def generate_scene_with_seedance(scene: dict[str, Any], out_mp4_path: str, clip_sec: int) -> bool:
-    photo_url = str(scene.get("photo_url") or "").strip()
-    if not photo_url:
+async def generate_scene_with_seedance(
+    scene: dict[str, Any],
+    out_mp4_path: str,
+    clip_sec: int,
+    photo_b64_uri: str,
+) -> bool:
+    if not photo_b64_uri:
         return False
 
     prompt = _build_seedance_film_prompt(scene, clip_sec)
@@ -486,11 +503,11 @@ async def generate_scene_with_seedance(scene: dict[str, Any], out_mp4_path: str,
 
     candidates = [
         (
-            "image_url+no_audio",
+            "image_url_b64+no_audio",
             {
                 "model": PRIMARY_VIDEO_MODEL,
                 "prompt": prompt,
-                "image_url": photo_url,
+                "image_url": photo_b64_uri,
                 "duration": clip_sec,
                 "resolution": RESOLUTION,
                 "aspect_ratio": ASPECT_RATIO,
@@ -498,11 +515,11 @@ async def generate_scene_with_seedance(scene: dict[str, Any], out_mp4_path: str,
             },
         ),
         (
-            "image+no_audio",
+            "first_frame_b64+no_audio",
             {
                 "model": PRIMARY_VIDEO_MODEL,
                 "prompt": prompt,
-                "image": photo_url,
+                "first_frame": photo_b64_uri,
                 "duration": clip_sec,
                 "resolution": RESOLUTION,
                 "aspect_ratio": ASPECT_RATIO,
@@ -510,11 +527,23 @@ async def generate_scene_with_seedance(scene: dict[str, Any], out_mp4_path: str,
             },
         ),
         (
-            "reference_images+no_audio",
+            "image_b64+no_audio",
             {
                 "model": PRIMARY_VIDEO_MODEL,
                 "prompt": prompt,
-                "reference_images": [photo_url],
+                "image": photo_b64_uri,
+                "duration": clip_sec,
+                "resolution": RESOLUTION,
+                "aspect_ratio": ASPECT_RATIO,
+                "generate_audio": False,
+            },
+        ),
+        (
+            "reference_images_b64+no_audio",
+            {
+                "model": PRIMARY_VIDEO_MODEL,
+                "prompt": prompt,
+                "reference_images": [photo_b64_uri],
                 "duration": clip_sec,
                 "resolution": RESOLUTION,
                 "aspect_ratio": ASPECT_RATIO,
@@ -523,15 +552,16 @@ async def generate_scene_with_seedance(scene: dict[str, Any], out_mp4_path: str,
         ),
     ]
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
+    async with httpx.AsyncClient(timeout=60.0) as client:
         create_data: dict[str, Any] | None = None
         for mode_name, body in candidates:
             print(f"Сцена #{scene.get('scene_number')} -> Seedance [{mode_name}] ({clip_sec}s)...", flush=True)
             resp = await client.post(f"{PROXY_BASE_URL}/videos", headers=headers, json=body)
             if resp.status_code < 400:
                 create_data = resp.json()
+                print(f"Сцена #{scene.get('scene_number')} принята с НАШИМ фото [{mode_name}]", flush=True)
                 break
-            print(f"Seedance отклонил [{mode_name}]: {resp.status_code} {resp.text[:200]}", flush=True)
+            print(f"Seedance отклонил [{mode_name}]: {resp.status_code} {resp.text[:220]}", flush=True)
             if resp.status_code not in (400, 422):
                 return False
 
@@ -555,7 +585,7 @@ async def generate_scene_with_seedance(scene: dict[str, Any], out_mp4_path: str,
                 poll_data = poll_resp.json()
                 status = _extract_status(poll_data)
                 if status in {"failed", "error", "cancelled", "canceled"}:
-                    print(f"Задача {job_id} завершилась со статусом '{status}'", flush=True)
+                    print(f"Задача {job_id} failed: {json.dumps(poll_data, ensure_ascii=False)[:220]}", flush=True)
                     return False
                 if status in {"completed", "succeeded", "done", "success"}:
                     video_url = _resolve_video_url(poll_data, job_id)
@@ -630,7 +660,6 @@ def _build_subtitle_filters(text: str, seg_dur: float, font_arg: str) -> list[st
     words = [w for w in _strip_style_tags(text).split(" ") if w]
     if not words:
         return []
-    # Короткие СДВГ-фрагменты по 3 слова с переносом на 1-2 строки, гарантированно влезают в 480px
     chunks = [" ".join(words[i : i + 3]) for i in range(0, len(words), 3)]
     weights = [max(len(c), 4) for c in chunks]
     total_w = sum(weights)
@@ -818,8 +847,10 @@ async def main() -> None:
                 total_dur += seg_dur
 
                 photo_url = scene.get("photo_url") or photo_catalog[idx % len(photo_catalog)]["url"]
-                img_path = str(tmp / f"photo_{idx}.jpg")
-                await download_image(photo_url, img_path)
+                raw_img_path = str(tmp / f"photo_raw_{idx}.jpg")
+                img_path = str(tmp / f"photo_9x16_{idx}.jpg")
+                await download_image(photo_url, raw_img_path)
+                photo_b64_uri = prepare_vertical_photo_and_b64(raw_img_path, img_path)
 
                 seg_mp4 = str(tmp / f"seg_{idx}.mp4")
                 sub_text = scene.get("subtitle") or scene["voiceover"]
@@ -828,7 +859,7 @@ async def main() -> None:
                 if ai_clips_used < MAX_AI_CLIPS:
                     ai_raw = str(tmp / f"ai_{idx}.mp4")
                     clip_len = min(max(int(round(seg_dur)), 3), AI_CLIP_SEC)
-                    animated = await generate_scene_with_seedance(scene, ai_raw, clip_len)
+                    animated = await generate_scene_with_seedance(scene, ai_raw, clip_len, photo_b64_uri)
                     if animated:
                         ai_clips_used += 1
                         render_video_segment(ai_raw, aud_path, sub_text, seg_dur, seg_mp4, font_arg)
@@ -848,7 +879,7 @@ async def main() -> None:
 
             await send_telegram_video(
                 final_mp4,
-                f"Beaugen Reels • #{DRAFT_ID} • {RESOLUTION} • {len(segment_paths)} сцен • Seedance: {ai_clips_used} • {round(total_dur, 1)}s",
+                f"Beaugen Reels • #{DRAFT_ID} • {RESOLUTION} • {len(segment_paths)} сцен • Seedance: {ai_clips_used} • {round(total_dur, 1)}s • Voice: {TTS_VOICE}",
             )
             _log_step(f"Видео отправлено в чат {CHAT_ID}", t0)
     except Exception as exc:
