@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import edge_tts
 import httpx
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
@@ -109,12 +110,14 @@ def _extract_scenes(draft: dict[str, Any]) -> list[dict[str, Any]]:
         cleaned: list[dict[str, Any]] = []
         for idx, item in enumerate(scenes, start=1):
             if isinstance(item, dict):
+                vo = str(item.get("voiceover") or "").strip()
+                sub = str(item.get("on_screen_text") or "").strip() or vo
                 cleaned.append(
                     {
                         "scene_number": item.get("scene_number", idx),
-                        "duration_sec": item.get("duration_sec", 4),
-                        "voiceover": str(item.get("voiceover") or "").strip(),
-                        "on_screen_text": str(item.get("on_screen_text") or "").strip(),
+                        "duration_sec": item.get("duration_sec", 5),
+                        "voiceover": vo,
+                        "on_screen_text": sub,
                         "visual_hint": str(item.get("visual_hint") or "").strip(),
                     }
                 )
@@ -124,7 +127,7 @@ def _extract_scenes(draft: dict[str, Any]) -> list[dict[str, Any]]:
     fallback_text = (
         str(draft.get("tg_post") or "").strip()
         or str(draft.get("raw_input") or "").strip()
-        or "Экспертный разбор ухода и эстетики от клиники Beaugen в 2026 году."
+        or "Экспертный разбор ухода и эстетики от института красоты Beaugen в 2026 году."
     )
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", fallback_text) if s.strip()]
     if not sentences:
@@ -133,89 +136,152 @@ def _extract_scenes(draft: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         {
             "scene_number": i + 1,
-            "duration_sec": 4,
+            "duration_sec": 5,
             "voiceover": sent,
-            "on_screen_text": sent[:50],
-            "visual_hint": sent[:80],
+            "on_screen_text": sent,
+            "visual_hint": sent[:90],
         }
         for i, sent in enumerate(sentences[:6])
     ]
 
 
-def _compute_duration_sec(scenes: list[dict[str, Any]]) -> int:
-    total = 0
-    for s in scenes:
-        try:
-            d = int(round(float(s.get("duration_sec") or 4)))
-        except (TypeError, ValueError):
-            d = 4
-        total += max(d, 2)
-    if total <= 0:
-        total = 20
-    return min(total, MAX_DURATION_SEC)
+def _build_voiceover_script(scenes: list[dict[str, Any]], max_chars: int = 420) -> str:
+    parts = [str(s.get("voiceover") or "").strip() for s in scenes if str(s.get("voiceover") or "").strip()]
+    text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+    if not text:
+        return "Рассказываем о бережном уходе и современных процедурах в институте красоты Beaugen."
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars]
+    last_punct = max(cut.rfind("."), cut.rfind("!"), cut.rfind("?"))
+    if last_punct > 120:
+        return cut[: last_punct + 1].strip()
+    last_space = cut.rfind(" ")
+    return (cut[:last_space] if last_space > 80 else cut).strip() + "."
 
 
-def build_viral_seedance_prompt(
+def _probe_audio_duration(audio_path: str) -> float:
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            audio_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return max(float(probe.stdout.strip()), 5.0)
+
+
+async def synthesize_voice(script_text: str, audio_path: str) -> float:
+    tts_ok = False
+    for voice in ("ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"):
+        for attempt in range(2):
+            try:
+                communicate = edge_tts.Communicate(script_text, voice=voice, rate="+0%")
+                with open(audio_path, "wb") as f:
+                    async for chunk in communicate.stream():
+                        if chunk["type"] == "audio":
+                            f.write(chunk["data"])
+                if os.path.exists(audio_path) and os.path.getsize(audio_path) > 1024:
+                    print(f"Озвучка готова через edge-tts ({voice})", flush=True)
+                    tts_ok = True
+                    break
+            except Exception as exc:
+                print(f"edge-tts ({voice}, попытка {attempt + 1}) ошибка: {exc}", flush=True)
+                await asyncio.sleep(1.0)
+        if tts_ok:
+            break
+
+    if not tts_ok:
+        from gtts import gTTS
+
+        print("Переключаюсь на резервный gTTS...", flush=True)
+        gTTS(text=script_text, lang="ru").save(audio_path)
+
+    raw_dur = _probe_audio_duration(audio_path)
+    if raw_dur > MAX_DURATION_SEC:
+        trimmed_path = audio_path + ".trim.mp3"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                audio_path,
+                "-t",
+                str(MAX_DURATION_SEC),
+                "-c:a",
+                "copy",
+                trimmed_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        os.replace(trimmed_path, audio_path)
+        return float(MAX_DURATION_SEC)
+
+    return min(raw_dur, float(MAX_DURATION_SEC))
+
+
+def build_calm_viral_seedance_prompt(
     scenes: list[dict[str, Any]],
     photo_catalog: list[dict[str, Any]],
     duration_sec: int,
 ) -> str:
+    """
+    Промпт для спокойного, читаемого и вирального Reels БЕЗ текста/субтитров в кадре.
+    """
     tags_summary = []
     for item in photo_catalog[:10]:
         tags = item.get("tags") or []
         if tags:
-            tags_summary.append(", ".join(tags[:5]))
+            tags_summary.append(", ".join(tags[:4]))
     visual_motifs = (
         "; ".join(tags_summary)
         if tags_summary
-        else "modern aesthetic clinic, glowing skin care, serene studio lighting"
+        else "serene aesthetic clinic interior, glowing healthy skin, soft skincare textures"
     )
 
-    beat_count = max(3, min(6, max(duration_sec // 4, 3)))
-    step = duration_sec / beat_count
-    beats: list[str] = []
+    # Делаем 3-4 спокойных плана по ~4-6 секунд, чтобы переходы не мелькали
+    shot_count = 3 if duration_sec <= 16 else 4
+    step = duration_sec / shot_count
+    shots: list[str] = []
 
-    for i in range(beat_count):
-        start_s = round(i * step, 1)
-        end_s = round(min((i + 1) * step, float(duration_sec)), 1)
-        scene = scenes[i] if i < len(scenes) else scenes[-1]
-        hint = (scene.get("visual_hint") or scene.get("voiceover") or "").strip()
-        hint_clean = re.sub(r"\s+", " ", hint)[:110]
+    motions = [
+        "very slow smooth push-in camera movement with gentle breathing pace",
+        "calm slow lateral glide across soft-focus clinic details and natural light",
+        "gradual unhurried zoom-in with soft depth of field and tranquil rhythm",
+        "gentle slow pull-back revealing calm aesthetic clinic atmosphere",
+    ]
 
-        if i == 0:
-            beats.append(
-                f"{start_s}-{end_s}s: Punchy viral hook in a modern luxury aesthetic clinic (Beaugen, 2026). "
-                f"Fast dynamic push-in camera, crisp studio lighting, natural radiant skin texture, "
-                f"high-contrast modern motion energy. Concept: {hint_clean}."
-            )
-        elif i == beat_count - 1:
-            beats.append(
-                f"{start_s}-{end_s}s: Confident resolution and magnetic closing beat with smooth slow-motion pull-back, "
-                f"emerald-teal (#008577) & clean alabaster aesthetic accents, inviting premium clinic atmosphere. Focus: {hint_clean}."
-            )
-        else:
-            camera_moves = [
-                "snappy whip-pan transition into a close-up detail shot",
-                "smooth tracking glide across sleek skincare textures and clinic ambiance",
-                "dynamic tilt-up with crisp depth of field and soft rim light",
-            ]
-            move = camera_moves[(i - 1) % len(camera_moves)]
-            beats.append(
-                f"{start_s}-{end_s}s: {move.capitalize()} highlighting {hint_clean or visual_motifs}. "
-                f"Keep pacing brisk, engaging, and visually varied."
-            )
+    for i in range(shot_count):
+        t_start = round(i * step, 1)
+        t_end = round(min((i + 1) * step, float(duration_sec)), 1)
+        scene = scenes[min(i, len(scenes) - 1)]
+        hint = re.sub(r"\s+", " ", (scene.get("visual_hint") or scene.get("voiceover") or "").strip())[:95]
+        shots.append(
+            f"{t_start}-{t_end}s: {motions[i % len(motions)]}, calm unhurried pacing, "
+            f"focus on {hint or visual_motifs}."
+        )
 
     prompt = (
-        f"High-retention vertical viral social media video (9:16, 2026 aesthetic) for Beaugen aesthetic clinic. "
-        f"Style: editorial luxury beauty & medical aesthetics, clean white/ivory and deep emerald-teal (#008577) "
-        f"visual cues, crisp natural lighting, shallow depth of field, zero boring slide-show look. "
-        f"Visual motifs from clinic library: {visual_motifs}. "
-        f"Timed shot list ({duration_sec}s total): " + " ".join(beats) + " "
-        f"Audio direction: subtle modern ambient pulse with crisp tactile sound accents matching cuts and camera motion. "
-        f"Negative constraints: no static presentation slides, no walls of text, no gibberish letters, "
-        f"no watermark, no distorted hands or faces."
+        f"Vertical 9:16 video (2026 aesthetic) for Beaugen beauty & medical aesthetics clinic. "
+        f"Calm, unhurried, high-retention pacing with smooth slow camera motion and soft cuts every 4-6 seconds "
+        f"so viewers can comfortably read subtitles without rushing. "
+        f"Clean white, ivory, and deep emerald-teal (#008577) visual atmosphere, soft natural daylight, "
+        f"clean skin textures, refined clinic mood. Motifs: {visual_motifs}. "
+        f"Timeline ({duration_sec}s): " + " ".join(shots) + " "
+        f"Strict rule: NO text, NO subtitles, NO captions, NO letters, NO numbers, NO logos, "
+        f"NO watermarks anywhere in the video frame. Clean visual footage only."
     )
-    return prompt[:1900]
+    return prompt[:1850]
 
 
 def _extract_job_id(payload: dict[str, Any]) -> str | None:
@@ -246,88 +312,7 @@ def _extract_status(payload: dict[str, Any]) -> str:
     return ""
 
 
-def _extract_video_url(payload: dict[str, Any]) -> str | None:
-    candidates: list[Any] = [
-        payload.get("url"),
-        payload.get("video_url"),
-        payload.get("output_url"),
-        payload.get("download_url"),
-    ]
-    data = payload.get("data")
-    if isinstance(data, dict):
-        candidates.extend(
-            [
-                data.get("url"),
-                data.get("video_url"),
-                data.get("output_url"),
-                data.get("download_url"),
-            ]
-        )
-        output = data.get("output")
-        if isinstance(output, dict):
-            candidates.extend([output.get("url"), output.get("video_url")])
-        elif isinstance(output, list) and output:
-            first = output[0]
-            if isinstance(first, str):
-                candidates.append(first)
-            elif isinstance(first, dict):
-                candidates.extend([first.get("url"), first.get("video_url")])
-
-    output_top = payload.get("output")
-    if isinstance(output_top, dict):
-        candidates.extend([output_top.get("url"), output_top.get("video_url")])
-    elif isinstance(output_top, list) and output_top:
-        first = output_top[0]
-        if isinstance(first, str):
-            candidates.append(first)
-        elif isinstance(first, dict):
-            candidates.extend([first.get("url"), first.get("video_url")])
-
-    for c in candidates:
-        if isinstance(c, str) and c.startswith(("http://", "https://")):
-            return c.strip()
-    return None
-
-
-def _collect_urls(obj: Any, found: list[str], depth: int = 0) -> None:
-    if depth > 6 or obj is None:
-        return
-    if isinstance(obj, str):
-        s = obj.strip()
-        if s.startswith(("http://", "https://")) and "/videos/" not in s.rstrip("/"):
-            found.append(s)
-        return
-    if isinstance(obj, list):
-        for item in obj:
-            _collect_urls(item, found, depth + 1)
-        return
-    if isinstance(obj, dict):
-        priority_keys = (
-            "url",
-            "video_url",
-            "download_url",
-            "output_url",
-            "file_url",
-            "content_url",
-            "media_url",
-            "mp4_url",
-            "video",
-            "result",
-            "output",
-            "data",
-            "assets",
-            "files",
-        )
-        for k in priority_keys:
-            if k in obj:
-                _collect_urls(obj[k], found, depth + 1)
-        for k, v in obj.items():
-            if k not in priority_keys and k != "polling_url":
-                _collect_urls(v, found, depth + 1)
-
-
 def _resolve_video_url(payload: dict[str, Any], job_id: str) -> str | None:
-    # 1. Прямо смотрим unsigned_urls / signed_urls / urls
     for list_key in ("unsigned_urls", "signed_urls", "urls"):
         arr = payload.get(list_key)
         if isinstance(arr, list):
@@ -343,7 +328,6 @@ def _resolve_video_url(payload: dict[str, Any], job_id: str) -> str | None:
                         return base + raw
                     return f"{PROXY_BASE_URL}/{raw.lstrip('/')}"
 
-    # 2. Рекурсивный поиск полных URL в остальных полях
     found: list[str] = []
 
     def _walk(obj: Any, depth: int = 0) -> None:
@@ -369,7 +353,6 @@ def _resolve_video_url(payload: dict[str, Any], job_id: str) -> str | None:
     if found:
         return found[0]
 
-    # 3. Запасной стандартный эндпоинт контента задачи
     if job_id:
         return f"{PROXY_BASE_URL}/videos/{job_id}/content?index=0"
     return None
@@ -433,7 +416,11 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
             )
 
         job_id = _extract_job_id(create_data) or ""
-        video_url = _resolve_video_url(create_data, job_id) if _extract_status(create_data) in {"completed", "succeeded", "done", "success"} else None
+        video_url = (
+            _resolve_video_url(create_data, job_id)
+            if _extract_status(create_data) in {"completed", "succeeded", "done", "success"}
+            else None
+        )
 
         if not video_url and job_id:
             deadline = time.monotonic() + MAX_POLL_SEC
@@ -467,7 +454,6 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
                     f"{json.dumps(last_poll_data or create_data, ensure_ascii=False)[:600]}"
                 )
 
-        # Скачиваем видео: сначала с авторизацией ProxyAPI, при необходимости — без заголовка
         async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as dl_client:
             dl_resp = await dl_client.get(video_url, headers={"Authorization": f"Bearer {PROXY_API_KEY}"})
             if dl_resp.status_code in (401, 403):
@@ -482,56 +468,218 @@ async def generate_seedance_video(prompt: str, out_mp4_path: str, duration_sec: 
             Path(out_mp4_path).write_bytes(content)
 
 
-def normalize_reels_mp4(raw_mp4_path: str, final_mp4_path: str, duration_sec: int) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        raw_mp4_path,
-        "-t",
-        str(min(duration_sec, MAX_DURATION_SEC)),
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-        "-movflags",
-        "+faststart",
-        final_mp4_path,
+def _wrap_cyrillic_lines(text: str, max_chars: int = 26, max_lines: int = 3) -> list[str]:
+    clean = re.sub(r"\s+", " ", text).strip()
+    if not clean:
+        return []
+    words = clean.split(" ")
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip() if cur else w
+        if len(cand) <= max_chars:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w[:max_chars]
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return lines
+
+
+def _escape_drawtext(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "’")
+        .replace("%", "\\%")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
+
+
+def _find_cyrillic_font() -> str:
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
     ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def _has_audio_stream(video_path: str) -> bool:
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            video_path,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return bool(probe.stdout.strip())
+
+
+def compose_final_reels(
+    raw_mp4_path: str,
+    audio_path: str,
+    scenes: list[dict[str, Any]],
+    final_mp4_path: str,
+    target_duration_sec: float,
+) -> None:
+    """
+    Растягивает/подрезает видео под длительность озвучки (до 30s), накладывает читаемые русские субтитры
+    и сводит с дорожкой озвучки (с лёгким фоновым звуком видео, если он есть).
+    """
+    dur = min(max(float(target_duration_sec), 5.0), float(MAX_DURATION_SEC))
+    video_raw_dur = _probe_audio_duration(raw_mp4_path) if _has_video_stream(raw_mp4_path) else dur
+    tempo = max(video_raw_dur / dur, 0.35) if dur > 0 else 1.0
+
+    # Строим субтитры по сценам на всю длительность ролика
+    sub_texts = [
+        str(s.get("on_screen_text") or s.get("voiceover") or "").strip()
+        for s in scenes
+        if str(s.get("on_screen_text") or s.get("voiceover") or "").strip()
+    ]
+    if not sub_texts:
+        sub_texts = ["Beaugen • Институт красоты"]
+
+    # Ограничиваем число блоков субтитров, чтобы каждый держался не слишком быстро
+    max_blocks = min(len(sub_texts), max(3, int(dur // 4)))
+    selected_subs = sub_texts[:max_blocks]
+    seg_dur = dur / len(selected_subs)
+
+    font_path = _find_cyrillic_font()
+    font_arg = f":fontfile='{_escape_drawtext(font_path)}'" if font_path else ""
+
+    vf_parts: list[str] = [
+        f"setpts={tempo:.4f}*PTS",
+        "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:color=#182221",
+        "fps=24",
+    ]
+
+    # Полупрозрачная подложка в нижней части экрана для уверенной читаемости
+    box_h = 240
+    box_y = 1280 - box_h - 140
+    vf_parts.append(f"drawbox=x=36:y={box_y}:w=648:h={box_h}:color=0x182221@0.68:t=fill")
+
+    for idx, raw_line in enumerate(selected_subs):
+        t0 = round(idx * seg_dur, 2)
+        t1 = round((idx + 1) * seg_dur, 2) if idx < len(selected_subs) - 1 else round(dur, 2)
+        wrapped = _wrap_cyrillic_lines(raw_line, max_chars=26, max_lines=3)
+        for line_i, line_str in enumerate(wrapped):
+            y_pos = box_y + 28 + line_i * 58
+            escaped = _escape_drawtext(line_str)
+            vf_parts.append(
+                f"drawtext=text='{escaped}'{font_arg}:fontcolor=white:fontsize=38:"
+                f"x=(w-text_w)/2:y={y_pos}:enable='between(t,{t0},{t1})'"
+            )
+
+    vf_chain = ",".join(vf_parts)
+
+    if _has_audio_stream(raw_mp4_path):
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            raw_mp4_path,
+            "-i",
+            audio_path,
+            "-filter_complex",
+            f"[0:v]{vf_chain}[v];[0:a]volume=0.18[va];[1:a]volume=1.0[aa];[va][aa]amix=inputs=2:duration=shortest[a]",
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-t",
+            str(dur),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movflags",
+            "+faststart",
+            final_mp4_path,
+        ]
+    else:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            raw_mp4_path,
+            "-i",
+            audio_path,
+            "-vf",
+            vf_chain,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-t",
+            str(dur),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            final_mp4_path,
+        ]
+
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                raw_mp4_path,
-                "-t",
-                str(min(duration_sec, MAX_DURATION_SEC)),
-                "-vf",
-                "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                "22",
-                "-preset",
-                "fast",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "160k",
-                "-movflags",
-                "+faststart",
-                final_mp4_path,
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        raise RuntimeError(f"Ошибка сборки видео в FFmpeg: {res.stderr[-600:]}")
+
+
+def _has_video_stream(path: str) -> bool:
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            path,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return bool(probe.stdout.strip())
 
 
 async def send_telegram_video(video_path: str, caption: str) -> None:
@@ -558,29 +706,29 @@ async def main() -> None:
         draft = await fetch_draft(DRAFT_ID)
         scenes = _extract_scenes(draft)
         photo_catalog = await fetch_photo_catalog(PHOTO_LIMIT)
-        duration_sec = _compute_duration_sec(scenes)
-        _log_step(
-            f"Черновик #{DRAFT_ID}: {len(scenes)} сцен, лимит длительности {duration_sec}s (max {MAX_DURATION_SEC}s)",
-            t0,
-        )
-
-        prompt = build_viral_seedance_prompt(scenes, photo_catalog, duration_sec)
-        _log_step("Сформирован виральный промпт для Seedance 2.0 Mini", t0)
+        script_text = _build_voiceover_script(scenes)
+        _log_step(f"Черновик #{DRAFT_ID}: {len(scenes)} сцен, текст озвучки ({len(script_text)} симв.)", t0)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
+            audio_path = str(tmp / "voice.mp3")
             raw_mp4 = str(tmp / "raw_seedance.mp4")
             final_mp4 = str(tmp / f"reels_{DRAFT_ID}.mp4")
 
-            await generate_seedance_video(prompt, raw_mp4, duration_sec)
+            voice_dur = await synthesize_voice(script_text, audio_path)
+            seedance_target_sec = min(max(int(round(voice_dur)), 5), MAX_DURATION_SEC)
+            _log_step(f"Озвучка готова ({voice_dur:.1f}s)", t0)
+
+            prompt = build_calm_viral_seedance_prompt(scenes, photo_catalog, seedance_target_sec)
+            await generate_seedance_video(prompt, raw_mp4, seedance_target_sec)
             _log_step("Видео скачано из Seedance 2.0 Mini", t0)
 
-            normalize_reels_mp4(raw_mp4, final_mp4, duration_sec)
-            _log_step("Видео нормализовано (до 30s, 720p, 9:16, со звуком)", t0)
+            compose_final_reels(raw_mp4, audio_path, scenes, final_mp4, voice_dur)
+            _log_step(f"Финальный Reels собран (до {MAX_DURATION_SEC}s, 720p, 9:16, озвучка + русские субтитры)", t0)
 
             await send_telegram_video(
                 final_mp4,
-                f"Beaugen Reels • #{DRAFT_ID} • Seedance 2.0 Mini (720p, 9:16, {duration_sec}s)",
+                f"Beaugen Reels • #{DRAFT_ID} • Seedance 2.0 Mini ({round(voice_dur, 1)}s)",
             )
             _log_step(f"Готовый Reels отправлен в чат {CHAT_ID}", t0)
     except Exception as exc:
