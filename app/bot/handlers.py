@@ -118,42 +118,42 @@ async def cb_draft_actions(callback: CallbackQuery) -> None:
         return
 
     if action == "make_reels":
-        await callback.answer("Собираю Reels...")
-        photo_urls = await _fetch_stock_photo_urls(limit=4)
-        if callback.message:
-            status_note = (
-                f"Найдено стоковых фото: {len(photo_urls)}."
-                if photo_urls
-                else "Стоковые фото не найдены — соберу на базовом фоне."
-            )
-            await callback.message.answer(f"Собираю Reels для черновика #{draft_id}... {status_note}")
+        gh_token = str(getattr(settings, "GITHUB_TOKEN", "") or "").strip()
+        if not gh_token:
+            await callback.answer("Не задан GITHUB_TOKEN на Render", show_alert=True)
+            return
 
-        reels = draft.get("reels") if isinstance(draft.get("reels"), dict) else {}
-        scenes = reels.get("scenes", [])
-        temp_video = f"/tmp/renders/reels_{draft_id}_reels.mp4"
+        chat_id = callback.message.chat.id if callback.message else user_id
+        gh_url = "https://api.github.com/repos/huanivanov93-maker/beaugen/actions/workflows/build_reels.yml/dispatches"
         try:
-            if scenes:
-                await build_reels_video(
-                    scenes=scenes,
-                    video_clips=[],
-                    output_path=temp_video,
-                    photo_urls=photo_urls,
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                r = await client.post(
+                    gh_url,
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "Authorization": f"Bearer {gh_token}",
+                    },
+                    json={
+                        "ref": "main",
+                        "inputs": {
+                            "draft_id": str(draft_id),
+                            "chat_id": str(chat_id),
+                            "photo_count": "4",
+                        },
+                    },
                 )
-                if callback.message and callback.bot and os.path.exists(temp_video):
-                    await callback.bot.send_video(
-                        chat_id=callback.message.chat.id,
-                        video=FSInputFile(temp_video),
-                        caption=f"Reels для черновика #{draft_id}",
-                    )
-            else:
-                if callback.message:
-                    await callback.message.answer("Нет сцен для Reels.")
-        except Exception as exc:
-            logger.warning("Reels build failed for %s: %s", draft_id, exc)
+                r.raise_for_status()
+            await callback.answer("Задача отправлена в GitHub Actions!")
             if callback.message:
-                await callback.message.answer(f"Не удалось собрать Reels: {exc}")
-        finally:
-            cleanup_render_files(temp_video)
+                await callback.message.answer(
+                    f"Сборка AI Reels для черновика #{draft_id} запущена в GitHub Actions. "
+                    "Видео придёт сюда примерно через 1–2 минуты."
+                )
+        except Exception as exc:
+            logger.warning("GitHub Actions dispatch failed for %s: %s", draft_id, exc)
+            await callback.answer("Ошибка запуска сборки", show_alert=True)
+            if callback.message:
+                await callback.message.answer(f"Не удалось запустить GitHub Actions: {exc}")
         return
 
     # pub_tg
