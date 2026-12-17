@@ -100,7 +100,7 @@ async def send_draft_for_approval(
     draft: dict,
     video_clips: list[str] | None = None,
 ) -> None:
-    """Отправляет только текстовый черновик. Reels собирается отдельно по кнопке."""
+    """Отправляет текстовый черновик на согласование. Reels собирается по кнопке из стоковых фото."""
     draft_id = draft["draft_id"]
     reels = draft.get("reels", {})
 
@@ -113,7 +113,7 @@ async def send_draft_for_approval(
         f"Пост для Telegram:\n{draft['tg_post']}\n\n"
         f"Концепт Reels: {hook_title}\n"
         f"Описание для Instagram:\n{caption_ig}\n\n"
-        f"Reels будет собран отдельно (позже на стоковых фото из Supabase)."
+        f"Нажми «Сделать Reels», чтобы собрать видео на базе фото из stock_media."
     )
 
     for approver_id in settings.approver_ids:
