@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     TIMEZONE: str = "Europe/Moscow"
     PORT: int = 8000
 
+    GITHUB_TOKEN: str = ""
+
     @property
     def approver_ids(self) -> set[int]:
         raw_sources = [
