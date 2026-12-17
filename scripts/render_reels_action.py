@@ -313,19 +313,21 @@ async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
-                "--use-gl=angle",
-                "--use-angle=swiftshader",
+                "--disable-gpu-sandbox",
+                "--headless=new",
             ],
         )
         page = await browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
-        await page.goto(Path(html_path).resolve().as_uri(), wait_until="domcontentloaded")
+        page.set_default_timeout(15000)
+
+        await page.goto(Path(html_path).resolve().as_uri(), wait_until="domcontentloaded", timeout=20000)
         await page.evaluate(
             """async () => {
                 const imgs = Array.from(document.querySelectorAll('img'));
                 await Promise.all(imgs.map((img) => {
                     if (img.complete) return Promise.resolve();
                     return new Promise((resolve) => {
-                        const timer = setTimeout(resolve, 2500);
+                        const timer = setTimeout(resolve, 2000);
                         img.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
                         img.addEventListener('error', () => { clearTimeout(timer); resolve(); }, { once: true });
                     });
@@ -352,7 +354,7 @@ async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec
                 "-r",
                 str(FPS),
                 "-crf",
-                "22",
+                "23",
                 "-preset",
                 "ultrafast",
                 raw_video_path,
@@ -362,6 +364,7 @@ async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec
             stderr=subprocess.PIPE,
         )
 
+        last_good_jpg: bytes | None = None
         try:
             for frame_idx in range(total_frames):
                 elapsed_ms = frame_idx * frame_interval * 1000.0
@@ -372,17 +375,33 @@ async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec
                     }""",
                     elapsed_ms,
                 )
-                jpg_bytes = await page.screenshot(type="jpeg", quality=82)
-                if ffmpeg_proc.stdin:
-                    ffmpeg_proc.stdin.write(jpg_bytes)
+
+                jpg_bytes: bytes | None = None
+                for _attempt in range(2):
+                    try:
+                        jpg_bytes = await page.screenshot(type="jpeg", quality=80, timeout=10000)
+                        last_good_jpg = jpg_bytes
+                        break
+                    except Exception:
+                        await asyncio.sleep(0.2)
+
+                if jpg_bytes is None:
+                    jpg_bytes = last_good_jpg
+
+                if jpg_bytes and ffmpeg_proc.stdin:
+                    try:
+                        ffmpeg_proc.stdin.write(jpg_bytes)
+                    except BrokenPipeError:
+                        break
         finally:
-            if ffmpeg_proc.stdin:
-                ffmpeg_proc.stdin.close()
             _, stderr_data = ffmpeg_proc.communicate(timeout=120)
             await browser.close()
 
         if ffmpeg_proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg завершился с ошибкой: {stderr_data.decode('utf-8', errors='ignore')}")
+            raise RuntimeError(
+                f"FFmpeg завершился с ошибкой ({ffmpeg_proc.returncode}): "
+                f"{stderr_data.decode('utf-8', errors='ignore')[-500:]}"
+            )
 
 
 def mux_audio_and_video(raw_video_path: str, audio_path: str, final_video_path: str) -> None:
