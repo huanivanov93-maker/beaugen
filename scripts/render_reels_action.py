@@ -1,25 +1,29 @@
 import asyncio
 import json
 import os
-import random
 import re
 import subprocess
+import tempfile
 from pathlib import Path
+from typing import Any
 
 import edge_tts
 import httpx
 from playwright.async_api import async_playwright
 
-BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
 SUPABASE_KEY = os.environ["SUPABASE_KEY"].strip()
 PROXY_API_KEY = os.environ["PROXY_API_KEY"].strip()
-PROXY_BASE_URL = os.environ["PROXY_BASE_URL"].strip().rstrip("/")
+PROXY_BASE_URL = os.environ.get("PROXY_BASE_URL", "https://api.proxyapi.ru/v1").strip().rstrip("/")
+
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 DRAFT_ID = os.environ["DRAFT_ID"].strip()
 CHAT_ID = os.environ["CHAT_ID"].strip()
-PHOTO_COUNT = int(os.environ.get("PHOTO_COUNT", "4"))
 
-# Каскад моделей через ProxyAPI: от дешёвых/быстрых к более сильным
+WIDTH = 1080
+HEIGHT = 1920
+FPS = 30
+
 MODEL_CASCADE = [
     "claude-sonnet-4-6",
     "claude-opus-4-6",
@@ -27,120 +31,217 @@ MODEL_CASCADE = [
 ]
 
 
-async def fetch_draft() -> dict | None:
-    headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
+def _sb_headers() -> dict[str, str]:
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+async def fetch_draft(draft_id: str) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(
             f"{SUPABASE_URL}/rest/v1/smm_drafts",
-            params={"draft_id": f"eq.{DRAFT_ID}", "select": "*"},
-            headers=headers,
+            params={"draft_id": f"eq.{draft_id}", "select": "*"},
+            headers=_sb_headers(),
         )
         r.raise_for_status()
         rows = r.json()
-        return rows[0] if rows else None
+    if not rows:
+        raise RuntimeError(f"Черновик {draft_id} не найден в smm_drafts")
+    return rows[0]
 
 
-async def fetch_photo_urls(limit: int) -> list[str]:
-    headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
+async def fetch_photo_catalog(limit: int = 80) -> list[dict[str, Any]]:
     async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(
             f"{SUPABASE_URL}/rest/v1/stock_media",
             params={
-                "select": "public_url",
+                "select": "id,public_url,tags,file_name",
                 "media_type": "eq.photo",
                 "is_active": "eq.true",
                 "public_url": "not.is.null",
+                "limit": str(limit),
             },
-            headers=headers,
+            headers=_sb_headers(),
         )
         r.raise_for_status()
         rows = r.json()
 
-    urls = [
-        str(row["public_url"]).strip()
-        for row in rows
-        if isinstance(row, dict) and str(row.get("public_url") or "").startswith(("http://", "https://"))
+    catalog: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("public_url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        raw_tags = row.get("tags")
+        if isinstance(raw_tags, list):
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        elif isinstance(raw_tags, str):
+            tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+        else:
+            tags = []
+        catalog.append(
+            {
+                "id": row.get("id"),
+                "url": url,
+                "tags": tags,
+            }
+        )
+    return catalog
+
+
+def _extract_scenes(draft: dict[str, Any]) -> list[dict[str, Any]]:
+    reels = draft.get("reels")
+    if isinstance(reels, str):
+        try:
+            reels = json.loads(reels)
+        except json.JSONDecodeError:
+            reels = {}
+    if not isinstance(reels, dict):
+        reels = {}
+
+    scenes = reels.get("scenes")
+    if isinstance(scenes, list) and scenes:
+        cleaned: list[dict[str, Any]] = []
+        for idx, item in enumerate(scenes, start=1):
+            if isinstance(item, dict):
+                cleaned.append(
+                    {
+                        "scene_number": item.get("scene_number", idx),
+                        "duration_sec": item.get("duration_sec", 4),
+                        "voiceover": str(item.get("voiceover") or "").strip(),
+                        "on_screen_text": str(item.get("on_screen_text") or "").strip(),
+                        "visual_hint": str(item.get("visual_hint") or "").strip(),
+                    }
+                )
+        if cleaned:
+            return cleaned
+
+    fallback_text = (
+        str(draft.get("tg_post") or "").strip()
+        or str(draft.get("raw_input") or "").strip()
+        or "Экспертный разбор ухода и эстетики от клиники Beaugen."
+    )
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", fallback_text) if s.strip()]
+    if not sentences:
+        sentences = [fallback_text]
+
+    return [
+        {
+            "scene_number": i + 1,
+            "duration_sec": 4,
+            "voiceover": sent,
+            "on_screen_text": sent[:55],
+            "visual_hint": sent[:80],
+        }
+        for i, sent in enumerate(sentences[:6])
     ]
-    random.shuffle(urls)
-    return urls[:limit]
 
 
-async def synthesize_voice(scenes: list[dict], audio_path: str) -> float:
+async def synthesize_voice(scenes: list[dict[str, Any]], audio_path: str) -> float:
     text = " ".join(
-        str(s.get("voiceover", "")).strip()
+        str(s.get("voiceover") or "").strip()
         for s in scenes
-        if str(s.get("voiceover", "")).strip()
+        if str(s.get("voiceover") or "").strip()
     )
     if not text:
-        text = "Подробный разбор ухода за кожей от клиники Beaugen."
+        text = "Актуальный разбор эстетики и ухода от клиники Beaugen."
 
-    # 1. Пробуем edge-tts (два голоса, по 2 попытки на случай временного 1006)
     tts_ok = False
     for voice in ("ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"):
         for attempt in range(2):
             try:
-                communicate = edge_tts.Communicate(text, voice=voice, rate="+5%")
+                communicate = edge_tts.Communicate(text, voice=voice, rate="+6%")
                 with open(audio_path, "wb") as f:
                     async for chunk in communicate.stream():
                         if chunk["type"] == "audio":
                             f.write(chunk["data"])
                 if os.path.exists(audio_path) and os.path.getsize(audio_path) > 1024:
-                    print(f"Озвучка создана через edge-tts ({voice})")
+                    print(f"Озвучка готова через edge-tts ({voice})")
                     tts_ok = True
                     break
             except Exception as exc:
-                print(f"edge-tts ({voice}, попытка {attempt + 1}) не сработал: {exc}")
+                print(f"edge-tts ({voice}, попытка {attempt + 1}) ошибка: {exc}")
                 await asyncio.sleep(1.5)
         if tts_ok:
             break
 
-    # 2. Резервный вариант: gTTS (работает по HTTP, без WebSocket)
     if not tts_ok:
         from gtts import gTTS
 
         print("Переключаюсь на резервный gTTS...")
         gTTS(text=text, lang="ru").save(audio_path)
 
-    # Узнаём точную длительность аудио через ffprobe
-    res = subprocess.run(
+    probe = subprocess.run(
         [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
             audio_path,
         ],
         capture_output=True,
         text=True,
         check=True,
     )
-    return max(float(res.stdout.strip()), 6.0)
+    return max(float(probe.stdout.strip()), 6.0)
 
 
-def _extract_html(raw: str) -> str:
-    cleaned = raw.strip()
-    match = re.search(r"```(?:html)?\s*(<!DOCTYPE html.*?</html>)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
-    if match:
-        return match.group(1)
-    if "<!DOCTYPE html" in cleaned or "<html" in cleaned:
-        return cleaned
-    return ""
+def _clean_html(raw: str) -> str:
+    text = raw.strip()
+    text = re.sub(r"^```(?:html)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+    idx = text.find("<!DOCTYPE")
+    if idx == -1:
+        idx = text.find("<html")
+    if idx > 0:
+        text = text[idx:]
+    return text.strip()
 
 
-async def generate_motion_html(scenes: list[dict], photo_urls: list[str], total_duration: float) -> str:
+async def generate_motion_html(
+    scenes: list[dict[str, Any]],
+    photo_catalog: list[dict[str, Any]],
+    total_duration: float,
+) -> str:
     system_prompt = (
-        "Ты — топ моушн-дизайнер. Сгенерируй ОДИН самодостаточный HTML-файл (с встроенным CSS и JS) "
-        "для вертикального Instagram Reels размером строго 1080x1920 px (overflow: hidden). "
-        "Стиль: премиальная эстетическая клиника Beaugen (глубокий тёмный фон #110e10, акценты шампань #e6c79c, "
-        "чистый белый текст, glassmorphism-карточки, плавные CSS @keyframes анимации, fade/slide/scale, "
-        "крупная читаемая типографика, анимированный прогресс-бар снизу). "
-        "Обязательно используй ВСЕ переданные URL фотографий (через <img> с object-fit: cover и мягким Ken Burns зумом). "
-        "Сцены должны автоматически сменять друг друга по таймингам так, чтобы суммарно занять указанную длительность. "
-        "Верни ТОЛЬКО готовый HTML-код без пояснений."
+        "Ты — режиссёр монтажа и моушн-дизайнер виральных коротких видео (Instagram Reels) "
+        "для клиники эстетической медицины Beaugen (beaugen.ru).\n"
+        "Сгенерируй ОДИН самодостаточный HTML-файл (встроенный CSS и JS) размером строго 1080x1920 px "
+        "(body { width: 1080px; height: 1920px; margin: 0; overflow: hidden; }).\n\n"
+        "ЖЁСТКИЕ ТРЕБОВАНИЯ:\n"
+        "1. АКТУАЛЬНЫЙ ГОД: Сейчас 2026 год. Запрещено писать 2025 как текущий год или прошлый/будущий в контексте «в этом году».\n"
+        "2. СТИЛЬ И ПАЛИТРА BEAUGEN: Оформление в эстетике бренда Beaugen (beaugen.ru) — чистая премиальная визуальная подача, "
+        "благородная контрастная типографика, читаемые плашки/градиенты поверх кадров и аккуратный брендинг Beaugen.\n"
+        "3. ЗАПРЕТ НА ПРЕЗЕНТАЦИИ И СЛАЙДЫ: Никаких статичных слайдов, карточек-презентаций, длинных абзацев или списков. "
+        "Ролик должен выглядеть как динамичный виральный монтаж.\n"
+        "4. ДИНАМИКА И РИТМ: Смена визуальных кадров и композиционных акцентов каждые 1.8–2.5 секунды "
+        "в пределах общей длительности total_duration_sec. Первые 0–2 сек — резкий цепляющий хук "
+        "(3–5 крупных слов, быстрый вход). На экране одновременно максимум 4–7 слов крупным шрифтом, "
+        "анимации через CSS transform/opacity и JS-таймер по текущему времени ролика (включая плавное движение камеры "
+        "Ken Burns / панорамирование / масштаб на фото и финальный CTA в конце).\n"
+        "5. ПОДБОР ФОТО ПО СМЫСЛУ: В user_prompt передан photo_catalog (список объектов с url и русскими tags). "
+        "Для каждой сцены и смены кадров выбирай фото из photo_catalog, чьи tags реально подходят по смыслу "
+        "к тексту, теме и настроению сцены. Используй только точные URL из photo_catalog.\n"
+        "6. НАДЁЖНОСТЬ РЕНДЕРА: Вся анимация должна управляться по времени (requestAnimationFrame / performance.now() "
+        "или CSS animations с фиксированными длительностями), без зависимости от кликов пользователя и внешних шрифтов/иконок, "
+        "которые могут не загрузиться. Если фото не загрузилось — плавный fallback-градиент.\n"
+        "Верни ТОЛЬКО готовый HTML-код без пояснений и markdown-блоков."
     )
+
     user_prompt = json.dumps(
         {
-            "total_duration_sec": round(total_duration, 1),
-            "photo_urls": photo_urls,
+            "year": 2026,
+            "brand": "Beaugen",
+            "website": "beaugen.ru",
+            "total_duration_sec": round(total_duration, 2),
+            "photo_catalog": photo_catalog,
             "scenes": scenes,
         },
         ensure_ascii=False,
@@ -151,10 +252,11 @@ async def generate_motion_html(scenes: list[dict], photo_urls: list[str], total_
         "Content-Type": "application/json",
     }
 
-    last_error = None
+    last_error: Exception | None = None
     async with httpx.AsyncClient(timeout=90.0) as client:
         for model in MODEL_CASCADE:
             try:
+                print(f"Генерирую motion HTML через модель: {model}")
                 resp = await client.post(
                     f"{PROXY_BASE_URL}/chat/completions",
                     headers=headers,
@@ -164,18 +266,20 @@ async def generate_motion_html(scenes: list[dict], photo_urls: list[str], total_
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": user_prompt},
                         ],
-                        "temperature": 0.6,
+                        "temperature": 0.7,
                     },
                 )
                 resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
-                html = _extract_html(content)
-                if html and len(html) > 300:
-                    print(f"HTML сгенерирован моделью: {model}")
+                data = resp.json()
+                content = data["choices"][0]["message"]["content"]
+                html = _clean_html(content)
+                if "<html" in html.lower() or "<body" in html.lower() or "<div" in html.lower():
                     return html
+                raise ValueError("Ответ модели не похож на валидный HTML")
             except httpx.HTTPStatusError as exc:
                 last_error = exc
-                print(f"Модель {model} не сработала: {exc} | {exc.response.text}")
+                body = exc.response.text[:400] if exc.response is not None else ""
+                print(f"Модель {model} не сработала: {exc} | {body}")
             except Exception as exc:
                 last_error = exc
                 print(f"Модель {model} не сработала: {exc}")
@@ -183,42 +287,98 @@ async def generate_motion_html(scenes: list[dict], photo_urls: list[str], total_
     raise RuntimeError(f"Ни одна модель из MODEL_CASCADE не вернула валидный HTML: {last_error}")
 
 
-async def record_html_to_mp4(html_path: str, audio_path: str, output_mp4: str, duration_sec: float) -> None:
-    video_dir = Path("/tmp/pw_video")
-    video_dir.mkdir(parents=True, exist_ok=True)
+async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec: float) -> None:
+    total_frames = max(int(duration_sec * FPS), FPS * 6)
+    frame_interval = 1.0 / FPS
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch()
-        context = await browser.new_context(
-            viewport={"width": 1080, "height": 1920},
-            record_video_dir=str(video_dir),
-            record_video_size={"width": 1080, "height": 1920},
+        browser = await p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--use-gl=angle",
+                "--use-angle=swiftshader",
+            ],
         )
-        page = await context.new_page()
-        await page.goto(f"file://{os.path.abspath(html_path)}", wait_until="networkidle")
-        # Даём проиграться всей анимации
-        await page.wait_for_timeout(int((duration_sec + 0.8) * 1000))
-        webm_path = await page.video.path()
-        await context.close()
-        await browser.close()
+        page = await browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
+        await page.goto(Path(html_path).resolve().as_uri(), wait_until="networkidle")
+        await page.wait_for_timeout(500)
 
-    # Склеиваем WebM из Playwright и MP3 из edge-tts в финальный MP4 (H.264)
+        ffmpeg_proc = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "-r",
+                str(FPS),
+                "-i",
+                "-",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-r",
+                str(FPS),
+                "-crf",
+                "20",
+                "-preset",
+                "fast",
+                raw_video_path,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        try:
+            for frame_idx in range(total_frames):
+                elapsed_ms = frame_idx * frame_interval * 1000.0
+                await page.evaluate(
+                    """(tMs) => {
+                        window.__REELS_TIME_MS__ = tMs;
+                        window.dispatchEvent(new CustomEvent('reels:tick', { detail: { elapsedMs: tMs } }));
+                    }""",
+                    elapsed_ms,
+                )
+                png_bytes = await page.screenshot(type="png")
+                if ffmpeg_proc.stdin:
+                    ffmpeg_proc.stdin.write(png_bytes)
+        finally:
+            if ffmpeg_proc.stdin:
+                ffmpeg_proc.stdin.close()
+            _, stderr_data = ffmpeg_proc.communicate(timeout=120)
+            await browser.close()
+
+        if ffmpeg_proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg завершился с ошибкой: {stderr_data.decode('utf-8', errors='ignore')}")
+
+
+def mux_audio_and_video(raw_video_path: str, audio_path: str, final_video_path: str) -> None:
     subprocess.run(
         [
-            "ffmpeg", "-y",
-            "-i", str(webm_path),
-            "-i", audio_path,
-            "-t", str(duration_sec),
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-movflags", "+faststart",
-            output_mp4,
+            "ffmpeg",
+            "-y",
+            "-i",
+            raw_video_path,
+            "-i",
+            audio_path,
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            final_video_path,
         ],
         check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
 
 
@@ -226,48 +386,45 @@ async def send_telegram_video(video_path: str, caption: str) -> None:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
     async with httpx.AsyncClient(timeout=120.0) as client:
         with open(video_path, "rb") as f:
-            r = await client.post(
+            resp = await client.post(
                 url,
-                data={"chat_id": CHAT_ID, "caption": caption[:1024]},
-                files={"video": ("reels.mp4", f, "video/mp4")},
+                data={"chat_id": CHAT_ID, "caption": caption[:1024], "supports_streaming": "true"},
+                files={"video": (f"reels_{DRAFT_ID}.mp4", f, "video/mp4")},
             )
-            r.raise_for_status()
+        resp.raise_for_status()
 
 
-async def send_telegram_message(text: str) -> None:
+async def send_telegram_error(message: str) -> None:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     async with httpx.AsyncClient(timeout=20.0) as client:
-        await client.post(url, data={"chat_id": CHAT_ID, "text": text[:4000]})
+        await client.post(url, data={"chat_id": CHAT_ID, "text": message[:4000]})
 
 
 async def main() -> None:
-    draft = await fetch_draft()
-    if not draft:
-        await send_telegram_message(f"Черновик #{DRAFT_ID} не найден в smm_drafts.")
-        return
-
-    reels = draft.get("reels") if isinstance(draft.get("reels"), dict) else {}
-    scenes = reels.get("scenes", [])
-    if not scenes:
-        await send_telegram_message(f"В черновике #{DRAFT_ID} нет сцен для Reels.")
-        return
-
-    photo_urls = await fetch_photo_urls(PHOTO_COUNT)
-    audio_path = f"/tmp/reels_{DRAFT_ID}.mp3"
-    html_path = f"/tmp/reels_{DRAFT_ID}.html"
-    output_mp4 = f"/tmp/reels_{DRAFT_ID}.mp4"
-
-    duration_sec = await synthesize_voice(scenes, audio_path)
-    html = await generate_motion_html(scenes, photo_urls, duration_sec)
-    Path(html_path).write_text(html, encoding="utf-8")
-
-    await record_html_to_mp4(html_path, audio_path, output_mp4, duration_sec)
-    await send_telegram_video(output_mp4, f"AI Reels для черновика #{DRAFT_ID} (фото: {len(photo_urls)})")
-
-
-if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        draft = await fetch_draft(DRAFT_ID)
+        scenes = _extract_scenes(draft)
+        photo_catalog = await fetch_photo_catalog(80)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            audio_path = str(tmp / "voice.mp3")
+            html_path = str(tmp / "motion.html")
+            raw_video_path = str(tmp / "raw.mp4")
+            final_video_path = str(tmp / f"reels_{DRAFT_ID}.mp4")
+
+            duration_sec = await synthesize_voice(scenes, audio_path)
+            html = await generate_motion_html(scenes, photo_catalog, duration_sec)
+            Path(html_path).write_text(html, encoding="utf-8")
+
+            await record_html_to_video(html_path, raw_video_path, duration_sec)
+            mux_audio_and_video(raw_video_path, audio_path, final_video_path)
+            await send_telegram_video(final_video_path, f"Beaugen Reels • Черновик #{DRAFT_ID}")
+            print(f"Готово: Reels для #{DRAFT_ID} отправлен в чат {CHAT_ID}")
     except Exception as exc:
-        asyncio.run(send_telegram_message(f"Ошибка сборки AI Reels #{DRAFT_ID}: {exc}"))
-        raise
+        err_text = f"Ошибка сборки AI Reels #{DRAFT_ID}: {exc}"
+        print(err_text)
+        try:
+            await send_telegram_error(err_text)
+        except Exception as tg_exc:
+            print(f"Не удалось отправить ошибку в
