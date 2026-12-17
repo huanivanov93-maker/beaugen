@@ -368,7 +368,7 @@ def build_calm_viral_seedance_prompt(
     )
 
     prompt = (
-        f"Vertical 9:16 video (2026 aesthetic) for Beaugen beauty & medical aesthetics clinic. "
+        f"Silent visual-only vertical 9:16 video (2026 aesthetic) for Beaugen beauty & medical aesthetics clinic. "
         f"{ref_note}"
         f"Calm, unhurried pacing with smooth slow camera motion so subtitles are easy to read. "
         f"Clean white, ivory, and deep emerald-teal (#008577) visual atmosphere. Motifs: {visual_motifs}. "
@@ -465,6 +465,20 @@ def _build_candidate_bodies(
     if first_ref:
         candidates.append(
             (
+                "ref_image_url+no_audio+480p",
+                {
+                    "model": model,
+                    "prompt": prompt,
+                    "image_url": first_ref,
+                    "duration": duration_sec,
+                    "resolution": RESOLUTION,
+                    "aspect_ratio": ASPECT_RATIO,
+                    "generate_audio": False,
+                },
+            )
+        )
+        candidates.append(
+            (
                 "ref_image_url+480p",
                 {
                     "model": model,
@@ -473,13 +487,12 @@ def _build_candidate_bodies(
                     "duration": duration_sec,
                     "resolution": RESOLUTION,
                     "aspect_ratio": ASPECT_RATIO,
-                    "generate_audio": True,
                 },
             )
         )
         candidates.append(
             (
-                "ref_images_list+480p",
+                "ref_images_list+no_audio+480p",
                 {
                     "model": model,
                     "prompt": prompt,
@@ -487,20 +500,21 @@ def _build_candidate_bodies(
                     "duration": duration_sec,
                     "resolution": RESOLUTION,
                     "aspect_ratio": ASPECT_RATIO,
+                    "generate_audio": False,
                 },
             )
         )
 
     candidates.append(
         (
-            "text+480p+duration",
+            "text+no_audio+480p+duration",
             {
                 "model": model,
                 "prompt": prompt,
                 "duration": duration_sec,
                 "resolution": RESOLUTION,
                 "aspect_ratio": ASPECT_RATIO,
-                "generate_audio": True,
+                "generate_audio": False,
             },
         )
     )
@@ -683,26 +697,6 @@ def _find_cyrillic_font() -> str:
         if os.path.exists(path):
             return path
     return ""
-
-
-def _has_stream(path: str, stream_type: str) -> bool:
-    probe = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            stream_type,
-            "-show_entries",
-            "stream=index",
-            "-of",
-            "csv=p=0",
-            path,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    return bool(probe.stdout.strip())
 
 
 def compose_final_reels(
