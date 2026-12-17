@@ -1,7 +1,10 @@
 import logging
+import os
+import random
+import httpx
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from app.config import settings
 from app.services.draft_store import cleanup_render_files, delete_draft, get_draft
@@ -15,6 +18,44 @@ from app.services.video_builder import build_reels_video
 
 router = Router()
 logger = logging.getLogger(__name__)
+
+
+async def _fetch_stock_photo_urls(limit: int = 4) -> list[str]:
+    base_url = str(getattr(settings, "SUPABASE_URL", "") or "").strip().rstrip("/")
+    api_key = str(getattr(settings, "SUPABASE_KEY", "") or "").strip()
+    if not base_url or not api_key:
+        return []
+
+    url = f"{base_url}/rest/v1/stock_media"
+    params = {
+        "select": "public_url",
+        "media_type": "eq.photo",
+        "is_active": "eq.true",
+        "public_url": "not.is.null",
+    }
+    headers = {
+        "apikey": api_key,
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(url, params=params, headers=headers)
+            resp.raise_for_status()
+            rows = resp.json()
+
+        urls = [
+            str(r["public_url"]).strip()
+            for r in rows
+            if isinstance(r, dict) and str(r.get("public_url") or "").startswith(("http://", "https://"))
+        ]
+        if not urls:
+            return []
+        random.shuffle(urls)
+        return urls[:limit]
+    except Exception as exc:
+        logger.warning("Не удалось получить фото из stock_media: %s", exc)
+        return []
 
 
 def _is_approver(user_id: int | None) -> bool:
@@ -78,29 +119,32 @@ async def cb_draft_actions(callback: CallbackQuery) -> None:
 
     if action == "make_reels":
         await callback.answer("Собираю Reels...")
+        photo_urls = await _fetch_stock_photo_urls(limit=4)
         if callback.message:
-            await callback.message.answer(
-                f"Собираю Reels для черновика #{draft_id}...\n"
-                "(Пока без стоковых фото — будет простой фон. "
-                "Когда загрузишь фото в Supabase Storage — подключу их.)"
+            status_note = (
+                f"Найдено стоковых фото: {len(photo_urls)}."
+                if photo_urls
+                else "Стоковые фото не найдены — соберу на базовом фоне."
             )
+            await callback.message.answer(f"Собираю Reels для черновика #{draft_id}... {status_note}")
 
         reels = draft.get("reels") if isinstance(draft.get("reels"), dict) else {}
         scenes = reels.get("scenes", [])
         temp_video = f"/tmp/renders/reels_{draft_id}_reels.mp4"
         try:
             if scenes:
-                # TODO: подтягивать стоковые фото из Supabase Storage как video_clips
-                await build_reels_video(scenes=scenes, video_clips=[], output_path=temp_video)
-                if callback.message and callback.bot:
-                    from aiogram.types import FSInputFile
-                    import os
-                    if os.path.exists(temp_video):
-                        await callback.bot.send_video(
-                            chat_id=callback.message.chat.id,
-                            video=FSInputFile(temp_video),
-                            caption=f"Reels для черновика #{draft_id}",
-                        )
+                await build_reels_video(
+                    scenes=scenes,
+                    video_clips=[],
+                    output_path=temp_video,
+                    photo_urls=photo_urls,
+                )
+                if callback.message and callback.bot and os.path.exists(temp_video):
+                    await callback.bot.send_video(
+                        chat_id=callback.message.chat.id,
+                        video=FSInputFile(temp_video),
+                        caption=f"Reels для черновика #{draft_id}",
+                    )
             else:
                 if callback.message:
                     await callback.message.answer("Нет сцен для Reels.")
