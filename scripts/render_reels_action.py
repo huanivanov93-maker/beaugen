@@ -492,7 +492,9 @@ async def generate_scene_with_seedance(
     clip_sec: int,
     photo_b64_uri: str,
 ) -> bool:
-    if not photo_b64_uri:
+    photo_url = str(scene.get("photo_url") or "").strip()
+    img_input = photo_url if photo_url.startswith(("http://", "https://")) else photo_b64_uri
+    if not img_input:
         return False
 
     prompt = _build_seedance_film_prompt(scene, clip_sec)
@@ -501,56 +503,98 @@ async def generate_scene_with_seedance(
         "Content-Type": "application/json",
     }
 
-    candidates = [
+    # Правильные форматы Seedance 2.x по документации ProxyAPI:
+    # 1) input_references с типом image_url
+    # 2) frame_images с frame_type="first_frame" и aspect_ratio="adaptive"
+    # (не смешиваем frame_images и input_references в одном запросе)
+    candidates: list[tuple[str, dict[str, Any]]] = [
         (
-            "image_url_b64+no_audio",
+            "input_references+no_audio",
             {
                 "model": PRIMARY_VIDEO_MODEL,
                 "prompt": prompt,
-                "image_url": photo_b64_uri,
                 "duration": clip_sec,
                 "resolution": RESOLUTION,
                 "aspect_ratio": ASPECT_RATIO,
                 "generate_audio": False,
+                "input_references": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": img_input},
+                    }
+                ],
             },
         ),
         (
-            "first_frame_b64+no_audio",
+            "frame_images_first_frame+adaptive",
             {
                 "model": PRIMARY_VIDEO_MODEL,
                 "prompt": prompt,
-                "first_frame": photo_b64_uri,
                 "duration": clip_sec,
                 "resolution": RESOLUTION,
-                "aspect_ratio": ASPECT_RATIO,
+                "aspect_ratio": "adaptive",
                 "generate_audio": False,
-            },
-        ),
-        (
-            "image_b64+no_audio",
-            {
-                "model": PRIMARY_VIDEO_MODEL,
-                "prompt": prompt,
-                "image": photo_b64_uri,
-                "duration": clip_sec,
-                "resolution": RESOLUTION,
-                "aspect_ratio": ASPECT_RATIO,
-                "generate_audio": False,
-            },
-        ),
-        (
-            "reference_images_b64+no_audio",
-            {
-                "model": PRIMARY_VIDEO_MODEL,
-                "prompt": prompt,
-                "reference_images": [photo_b64_uri],
-                "duration": clip_sec,
-                "resolution": RESOLUTION,
-                "aspect_ratio": ASPECT_RATIO,
-                "generate_audio": False,
+                "frame_images": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": img_input},
+                        "frame_type": "first_frame",
+                    }
+                ],
             },
         ),
     ]
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        create_data: dict[str, Any] | None = None
+        for mode_name, body in candidates:
+            print(f"Сцена #{scene.get('scene_number')} -> Seedance [{mode_name}] ({clip_sec}s)...", flush=True)
+            resp = await client.post(f"{PROXY_BASE_URL}/videos", headers=headers, json=body)
+            if resp.status_code < 400:
+                create_data = resp.json()
+                print(f"Сцена #{scene.get('scene_number')} принята с НАШИМ фото [{mode_name}]", flush=True)
+                break
+            print(f"Seedance отклонил [{mode_name}]: {resp.status_code} {resp.text[:220]}", flush=True)
+            if resp.status_code not in (400, 422):
+                return False
+
+        if not create_data:
+            return False
+
+        job_id = _extract_job_id(create_data) or ""
+        video_url = (
+            _resolve_video_url(create_data, job_id)
+            if _extract_status(create_data) in {"completed", "succeeded", "done", "success"}
+            else None
+        )
+
+        if not video_url and job_id:
+            deadline = time.monotonic() + MAX_POLL_SEC
+            while time.monotonic() < deadline:
+                await asyncio.sleep(POLL_INTERVAL_SEC)
+                poll_resp = await client.get(f"{PROXY_BASE_URL}/videos/{job_id}", headers=headers)
+                if poll_resp.status_code >= 400:
+                    return False
+                poll_data = poll_resp.json()
+                status = _extract_status(poll_data)
+                if status in {"failed", "error", "cancelled", "canceled"}:
+                    print(f"Задача {job_id} failed: {json.dumps(poll_data, ensure_ascii=False)[:220]}", flush=True)
+                    return False
+                if status in {"completed", "succeeded", "done", "success"}:
+                    video_url = _resolve_video_url(poll_data, job_id)
+                    break
+
+        if not video_url:
+            return False
+
+        async with httpx.AsyncClient(timeout=90.0, follow_redirects=True) as dl_client:
+            dl_resp = await dl_client.get(video_url, headers={"Authorization": f"Bearer {PROXY_API_KEY}"})
+            if dl_resp.status_code in (401, 403):
+                dl_resp = await dl_client.get(video_url)
+            if dl_resp.status_code >= 400 or len(dl_resp.content) < 1024:
+                return False
+            Path(out_mp4_path).write_bytes(dl_resp.content)
+            return True
 
     async with httpx.AsyncClient(timeout=60.0) as client:
         create_data: dict[str, Any] | None = None
