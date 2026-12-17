@@ -1,0 +1,52 @@
+name: Build AI Motion Reels
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft_id:
+        description: "ID черновика из smm_drafts"
+        required: true
+      chat_id:
+        description: "Telegram chat_id для отправки видео"
+        required: true
+      photo_count:
+        description: "Сколько стоковых фото взять"
+        required: false
+        default: "4"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system deps (ffmpeg + fonts)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python deps & Playwright Chromium
+        run: |
+          pip install --no-cache-dir httpx edge-tts playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Generate HTML via ProxyAPI & Render Reels
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          PROXY_API_KEY: ${{ secrets.PROXY_API_KEY }}
+          PROXY_BASE_URL: ${{ secrets.PROXY_BASE_URL }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          PHOTO_COUNT: ${{ inputs.photo_count }}
+        run: python scripts/render_reels_action.py
