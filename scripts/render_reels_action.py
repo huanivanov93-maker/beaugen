@@ -21,9 +21,9 @@ PHOTO_COUNT = int(os.environ.get("PHOTO_COUNT", "4"))
 
 # Каскад моделей через ProxyAPI: от дешёвых/быстрых к более сильным
 MODEL_CASCADE = [
-    "deepseek/deepseek-chat",
-    "google/gemini-2.5-flash",
-    "anthropic/claude-sonnet-4-5",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "deepseek-chat",
 ]
 
 
@@ -148,6 +148,9 @@ async def generate_motion_html(scenes: list[dict], photo_urls: list[str], total_
                 if html and len(html) > 300:
                     print(f"HTML сгенерирован моделью: {model}")
                     return html
+            except httpx.HTTPStatusError as exc:
+                last_error = exc
+                print(f"Модель {model} не сработала: {exc} | {exc.response.text}")
             except Exception as exc:
                 last_error = exc
                 print(f"Модель {model} не сработала: {exc}")
