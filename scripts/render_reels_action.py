@@ -19,28 +19,31 @@ PROXY_BASE_URL = os.environ.get("PROXY_BASE_URL", "https://api.proxyapi.ru/v1").
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 DRAFT_ID = os.environ["DRAFT_ID"].strip()
 CHAT_ID = os.environ["CHAT_ID"].strip()
-PHOTO_LIMIT = max(int(os.environ.get("PHOTO_COUNT", "15")), 4)
+PHOTO_LIMIT = max(int(os.environ.get("PHOTO_COUNT", "20")), 5)
 
-# Тестовый режим 480p (480x854, 9:16)
+# Сценарий через DeepSeek (через ProxyAPI)
+DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip()
+USE_DEEPSEEK_DIRECTOR = os.environ.get("USE_DEEPSEEK_DIRECTOR", "1").strip() == "1"
+
+# Видео: тестовый режим 480p (480x854, 9:16)
 PRIMARY_VIDEO_MODEL = os.environ.get("SEEDANCE_MODEL", "bytedance/seedance-2.0-mini").strip()
-USE_AI_I2V_CLIPS = os.environ.get("USE_AI_I2V_CLIPS", "1").strip() == "1"
-MAX_AI_CLIPS = max(int(os.environ.get("MAX_AI_CLIPS", "1")), 0)  # 1 AI-клип в тесте для экономии, остальное — динамичный монтаж ваших фото
-
 MAX_DURATION_SEC = 30
-AI_CLIP_SEC = 5
+AI_CLIP_SEC = max(min(int(os.environ.get("AI_CLIP_SEC", "5")), 10), 3)
+MAX_AI_CLIPS = max(int(os.environ.get("MAX_AI_CLIPS", "4")), 0)
+
 RESOLUTION = "480p"
 WIDTH, HEIGHT = 480, 854
 FPS = 24
 ASPECT_RATIO = "9:16"
 POLL_INTERVAL_SEC = 5.0
-MAX_POLL_SEC = 300.0
+MAX_POLL_SEC = 360.0
 
 # Озвучка: fish-audio/drama-3 через ProxyAPI + резерв на edge-tts / gTTS
 TTS_MODEL = os.environ.get("TTS_MODEL", "fish-audio/drama-3").strip()
 TTS_VOICE = os.environ.get("TTS_VOICE", "alloy").strip()
 TTS_STYLE_PREFIX = os.environ.get(
     "TTS_STYLE_PREFIX",
-    "[warm, energetic yet calm aesthetic clinic expert, crisp pacing]",
+    "[warm, crisp, engaging aesthetic clinic expert, natural pacing]",
 ).strip()
 
 
@@ -75,7 +78,7 @@ async def fetch_draft(draft_id: str) -> dict[str, Any]:
     return rows[0]
 
 
-async def fetch_photo_catalog(limit: int = 15) -> list[dict[str, Any]]:
+async def fetch_photo_catalog(limit: int = 20) -> list[dict[str, Any]]:
     async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(
             f"{SUPABASE_URL}/rest/v1/stock_media",
@@ -92,7 +95,7 @@ async def fetch_photo_catalog(limit: int = 15) -> list[dict[str, Any]]:
         rows = r.json()
 
     catalog: list[dict[str, Any]] = []
-    for row in rows:
+    for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         url = str(row.get("public_url") or "").strip()
@@ -105,11 +108,36 @@ async def fetch_photo_catalog(limit: int = 15) -> list[dict[str, Any]]:
             tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
         else:
             tags = []
-        catalog.append({"id": row.get("id"), "url": url, "tags": tags})
+        file_name = str(row.get("file_name") or f"photo_{idx + 1}").strip()
+        catalog.append(
+            {
+                "id": row.get("id") or f"p{idx + 1}",
+                "url": url,
+                "tags": tags,
+                "file_name": file_name,
+            }
+        )
     return catalog
 
 
-def _extract_scenes(draft: dict[str, Any]) -> list[dict[str, Any]]:
+def _extract_json_block(raw: str) -> dict[str, Any] | None:
+    s = raw.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, flags=re.DOTALL)
+    if fence:
+        s = fence.group(1)
+    else:
+        start = s.find("{")
+        end = s.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            s = s[start : end + 1]
+    try:
+        parsed = json.loads(s)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _fallback_scenes_from_draft(draft: dict[str, Any], photo_catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
     reels = draft.get("reels")
     if isinstance(reels, str):
         try:
@@ -119,75 +147,193 @@ def _extract_scenes(draft: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(reels, dict):
         reels = {}
 
-    scenes = reels.get("scenes")
-    if isinstance(scenes, list) and scenes:
-        cleaned: list[dict[str, Any]] = []
-        for idx, item in enumerate(scenes, start=1):
-            if isinstance(item, dict):
-                vo = _strip_style_tags(str(item.get("voiceover") or "").strip())
-                sub = _strip_style_tags(str(item.get("on_screen_text") or "").strip()) or vo
-                if vo:
-                    cleaned.append(
-                        {
-                            "scene_number": item.get("scene_number", idx),
-                            "voiceover": vo,
-                            "on_screen_text": sub,
-                            "visual_hint": _strip_style_tags(str(item.get("visual_hint") or "").strip()),
-                        }
-                    )
-        if cleaned:
-            return cleaned[:6]
+    raw_scenes = reels.get("scenes")
+    scenes: list[dict[str, Any]] = []
+    if isinstance(raw_scenes, list) and raw_scenes:
+        for idx, item in enumerate(raw_scenes[:6], start=1):
+            if not isinstance(item, dict):
+                continue
+            vo = _strip_style_tags(str(item.get("voiceover") or "").strip())
+            sub = _strip_style_tags(str(item.get("on_screen_text") or "").strip()) or vo
+            hint = _strip_style_tags(str(item.get("visual_hint") or "").strip())
+            photo = photo_catalog[(idx - 1) % len(photo_catalog)] if photo_catalog else {}
+            if vo:
+                scenes.append(
+                    {
+                        "scene_number": idx,
+                        "photo_url": photo.get("url", ""),
+                        "has_person": False,
+                        "camera_move": "smooth dolly push-in with subtle parallax",
+                        "motion_prompt": hint or "Calm luxury clinic atmosphere with natural light and gentle camera glide.",
+                        "voiceover": vo,
+                        "subtitle": sub,
+                    }
+                )
+    if scenes:
+        return scenes
 
-    fallback_text = (
+    source_text = (
         str(draft.get("tg_post") or "").strip()
         or str(draft.get("raw_input") or "").strip()
-        or "Экспертный разбор ухода и эстетики от института красоты Beaugen."
+        or "Как работает бережная эстетика в клинике Beaugen и кому подойдёт процедура."
     )
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", fallback_text) if s.strip()]
-    return [
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", source_text) if len(p.strip()) > 3]
+    if not parts:
+        parts = [source_text]
+
+    # Дробим на короткие динамичные биты (до 6 штук), чтобы удерживать внимание в ленте
+    short_beats: list[str] = []
+    for p in parts:
+        words = p.split()
+        if len(words) > 14:
+            mid = len(words) // 2
+            short_beats.append(" ".join(words[:mid]))
+            short_beats.append(" ".join(words[mid:]))
+        else:
+            short_beats.append(p)
+        if len(short_beats) >= 6:
+            break
+
+    moves = [
+        "fast dynamic hook push-in into subject",
+        "smooth 3D camera glide and subtle parallax across interior",
+        "cinematic lateral tracking shot with soft depth of field",
+        "confident close-up zoom with gentle natural movement",
+    ]
+    result: list[dict[str, Any]] = []
+    for idx, beat in enumerate(short_beats[:6], start=1):
+        photo = photo_catalog[(idx - 1) % len(photo_catalog)] if photo_catalog else {}
+        result.append(
+            {
+                "scene_number": idx,
+                "photo_url": photo.get("url", ""),
+                "has_person": False,
+                "camera_move": moves[(idx - 1) % len(moves)],
+                "motion_prompt": f"High-retention vertical cinema shot based on the reference photo: {beat[:90]}.",
+                "voiceover": beat,
+                "subtitle": beat,
+            }
+        )
+    return result
+
+
+async def build_director_script_with_deepseek(
+    draft: dict[str, Any],
+    photo_catalog: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    DeepSeek перерабатывает пост канала в динамичный сценарий для Seedance:
+    хук в начале, быстрая смена кадров (СДВГ-ритм для удержания), привязка к фото из stock_media,
+    пролёты камеры и живая речь людей на фото (если в сцене есть человек).
+    """
+    fallback = _fallback_scenes_from_draft(draft, photo_catalog)
+    if not USE_DEEPSEEK_DIRECTOR or not PROXY_API_KEY or not DEEPSEEK_MODEL:
+        return fallback
+
+    post_body = (
+        f"tg_post:\n{str(draft.get('tg_post') or '')[:1800]}\n\n"
+        f"raw_input:\n{str(draft.get('raw_input') or '')[:1000]}"
+    ).strip()
+
+    photos_brief = [
         {
-            "scene_number": i + 1,
-            "voiceover": sent,
-            "on_screen_text": sent,
-            "visual_hint": sent[:90],
+            "index": i,
+            "file_name": p.get("file_name"),
+            "tags": p.get("tags", [])[:8],
+            "url": p.get("url"),
         }
-        for i, sent in enumerate((sentences or [fallback_text])[:5])
+        for i, p in enumerate(photo_catalog[:16])
     ]
 
+    system_prompt = (
+        "Ты — режиссёр виральных вертикальных роликов (Reels/Shorts, 9:16) для клиники эстетики и косметологии Beaugen. "
+        "Твоя задача: переработать пост из канала в цепляющий сценарий до 25-30 секунд с лёгким 'СДВГ-ритмом' "
+        "(острый хук в 1-й сцене, короткие ёмкие реплики по 1-2 предложения, смена планов каждые ~3-5 секунд, "
+        "чтобы зритель не пролистывал ленту). "
+        "Важно: сценарий должен опираться на реальные фотографии из каталога stock_media. "
+        "Если в выбранном фото есть человек/специалист/пациент — укажи has_person=true и опиши в motion_prompt "
+        "живую естественную мимику, взгляд и артикуляцию речи ('speaking naturally with subtle expressive facial motion'). "
+        "Если на фото интерьер/детали — опиши плавный кинематографичный пролёт камеры (dolly, pan, parallax, light movement) "
+        "строго в рамках этого интерьера, не выдумывая посторонних зданий. "
+        "Верни ТОЛЬКО валидный JSON вида:\n"
+        '{"scenes":[{"photo_index":0,"has_person":false,"camera_move":"...","motion_prompt":"...","voiceover":"...","subtitle":"..."}]}'
+    )
 
-def _pick_scene_photos(
-    scenes: list[dict[str, Any]],
-    photo_catalog: list[dict[str, Any]],
-) -> list[str]:
-    if not photo_catalog:
-        return []
+    user_prompt = (
+        f"Пост из канала:\n{post_body}\n\n"
+        f"Доступные фото из stock_media:\n{json.dumps(photos_brief, ensure_ascii=False)}"
+    )
 
-    used: set[str] = set()
-    picked: list[str] = []
-    all_urls = [p["url"] for p in photo_catalog]
+    headers = {
+        "Authorization": f"Bearer {PROXY_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": DEEPSEEK_MODEL,
+        "temperature": 0.7,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
 
-    for scene in scenes:
-        context_words = set(
-            re.findall(r"[a-zа-яё]{3,}", f"{scene.get('visual_hint', '')} {scene.get('voiceover', '')}".lower())
-        )
-        best_url = None
-        best_score = -1
-        for item in photo_catalog:
-            url = item["url"]
-            if url in used and len(used) < len(all_urls):
-                continue
-            tag_text = " ".join(str(t).lower() for t in (item.get("tags") or []))
-            score = sum(1 for w in context_words if w in tag_text)
-            if any(k in tag_text for k in ("интерьер", "клиник", "кабинет", "косметолог", "уход", "кожа")):
-                score += 2
-            if score > best_score:
-                best_score = score
-                best_url = url
-        chosen = best_url or all_urls[len(picked) % len(all_urls)]
-        used.add(chosen)
-        picked.append(chosen)
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(f"{PROXY_BASE_URL}/chat/completions", headers=headers, json=payload)
+            if resp.status_code >= 400:
+                print(f"DeepSeek ({resp.status_code}): {resp.text[:250]} -> запасной сценарий", flush=True)
+                return fallback
+            data = resp.json()
+            content = (
+                data.get("choices", [{}])[0]
+                .get("message", {})
+                .get("content", "")
+            )
+            parsed = _extract_json_block(str(content))
+            raw_scenes = parsed.get("scenes") if isinstance(parsed, dict) else None
+            if not isinstance(raw_scenes, list) or not raw_scenes:
+                print("DeepSeek вернул неструктурированный ответ -> запасной сценарий", flush=True)
+                return fallback
 
-    return picked
+            built: list[dict[str, Any]] = []
+            for idx, sc in enumerate(raw_scenes[:6], start=1):
+                if not isinstance(sc, dict):
+                    continue
+                vo = _strip_style_tags(str(sc.get("voiceover") or "").strip())
+                if not vo:
+                    continue
+                sub = _strip_style_tags(str(sc.get("subtitle") or sc.get("on_screen_text") or "").strip()) or vo
+                p_idx = sc.get("photo_index", idx - 1)
+                try:
+                    p_idx_int = int(p_idx)
+                except (TypeError, ValueError):
+                    p_idx_int = idx - 1
+                chosen_photo = (
+                    photo_catalog[p_idx_int % len(photo_catalog)]
+                    if photo_catalog
+                    else {"url": ""}
+                )
+                built.append(
+                    {
+                        "scene_number": idx,
+                        "photo_url": chosen_photo.get("url", ""),
+                        "has_person": bool(sc.get("has_person", False)),
+                        "camera_move": _strip_style_tags(str(sc.get("camera_move") or "smooth dolly camera glide")),
+                        "motion_prompt": _strip_style_tags(
+                            str(sc.get("motion_prompt") or f"Dynamic cinema motion from reference image: {vo[:80]}")
+                        ),
+                        "voiceover": vo,
+                        "subtitle": sub,
+                    }
+                )
+
+            if built:
+                print(f"DeepSeek собрал сценарий из {len(built)} сцен", flush=True)
+                return built
+    except Exception as exc:
+        print(f"Ошибка обращения к DeepSeek ({DEEPSEEK_MODEL}): {exc} -> запасной сценарий", flush=True)
+
+    return fallback
 
 
 def _probe_media_duration(media_path: str) -> float:
@@ -226,7 +372,7 @@ async def synthesize_voice_clip(script_text: str, audio_path: str) -> float:
             "response_format": "mp3",
         }
         try:
-            async with httpx.AsyncClient(timeout=40.0) as client:
+            async with httpx.AsyncClient(timeout=45.0) as client:
                 resp = await client.post(f"{PROXY_BASE_URL}/audio/speech", headers=headers, json=payload)
                 if resp.status_code < 400 and len(resp.content) > 512:
                     Path(audio_path).write_bytes(resp.content)
@@ -238,8 +384,8 @@ async def synthesize_voice_clip(script_text: str, audio_path: str) -> float:
 
     if not tts_ok:
         for voice, pitch, rate in (
-            ("ru-RU-DariyaNeural", "-3Hz", "+5%"),
-            ("ru-RU-SvetlanaNeural", "-2Hz", "+5%"),
+            ("ru-RU-DariyaNeural", "-3Hz", "+6%"),
+            ("ru-RU-SvetlanaNeural", "-2Hz", "+6%"),
         ):
             try:
                 communicate = edge_tts.Communicate(clean_text, voice=voice, rate=rate, pitch=pitch)
@@ -309,24 +455,35 @@ def _resolve_video_url(payload: dict[str, Any], job_id: str) -> str | None:
     return None
 
 
-async def try_animate_photo_with_seedance(photo_url: str, hint: str, out_mp4_path: str) -> bool:
-    """
-    Пытается оживить КОНКРЕТНОЕ фото клиники (image-to-video) без звука и без текста в кадре.
-    Если шлюз не принимает image-to-video параметры — возвращает False, чтобы использовать
-    динамичный монтаж этого же реального фото через FFmpeg (и не рисовать чужой интерьер!).
-    """
-    prompt = (
-        f"Animate this exact clinic photo with subtle, realistic slow push-in camera motion and gentle natural light shimmer. "
-        f"Keep the exact same interior, furniture, colors, and objects from the input photo without changing the room. "
-        f"Visual vibe: {hint[:80] or 'luxury aesthetic clinic'}. "
-        f"Silent visual only. STRICTLY NO text, NO subtitles, NO captions, NO logos, NO watermarks."
+def _build_seedance_film_prompt(scene: dict[str, Any], clip_sec: int) -> str:
+    camera_move = scene.get("camera_move") or "smooth dolly push-in with subtle parallax"
+    motion_prompt = scene.get("motion_prompt") or "Luxury aesthetic clinic scene with natural motion."
+    speaking_clause = (
+        " If people are present in the reference photo, keep their exact identity and appearance while giving them "
+        "natural lifelike facial expressions, subtle head/hand movement, and realistic speech articulation in sync with the scene."
+        if scene.get("has_person")
+        else " Preserve the exact clinic interior, lighting, and objects from the reference photo with smooth cinema camera flight."
     )
+    return (
+        f"High-production vertical 9:16 cinema film shot ({clip_sec}s) for Beaugen aesthetic clinic, "
+        f"built directly from the provided reference photograph. Camera trajectory: {camera_move}. "
+        f"Action & atmosphere: {motion_prompt}.{speaking_clause} "
+        f"Rich editorial color grading, crisp depth of field, high-retention social media pacing. "
+        f"STRICT RULE: NO text, NO subtitles, NO captions, NO letters, NO numbers, NO logos, NO watermarks."
+    )[:1850]
+
+
+async def generate_scene_with_seedance(scene: dict[str, Any], out_mp4_path: str, clip_sec: int) -> bool:
+    photo_url = str(scene.get("photo_url") or "").strip()
+    if not photo_url:
+        return False
+
+    prompt = _build_seedance_film_prompt(scene, clip_sec)
     headers = {
         "Authorization": f"Bearer {PROXY_API_KEY}",
         "Content-Type": "application/json",
     }
 
-    # ТОЛЬКО варианты с передачей реального фото (без fallback на text-to-video!)
     candidates = [
         (
             "image_url+no_audio",
@@ -334,7 +491,7 @@ async def try_animate_photo_with_seedance(photo_url: str, hint: str, out_mp4_pat
                 "model": PRIMARY_VIDEO_MODEL,
                 "prompt": prompt,
                 "image_url": photo_url,
-                "duration": AI_CLIP_SEC,
+                "duration": clip_sec,
                 "resolution": RESOLUTION,
                 "aspect_ratio": ASPECT_RATIO,
                 "generate_audio": False,
@@ -346,7 +503,7 @@ async def try_animate_photo_with_seedance(photo_url: str, hint: str, out_mp4_pat
                 "model": PRIMARY_VIDEO_MODEL,
                 "prompt": prompt,
                 "image": photo_url,
-                "duration": AI_CLIP_SEC,
+                "duration": clip_sec,
                 "resolution": RESOLUTION,
                 "aspect_ratio": ASPECT_RATIO,
                 "generate_audio": False,
@@ -358,7 +515,7 @@ async def try_animate_photo_with_seedance(photo_url: str, hint: str, out_mp4_pat
                 "model": PRIMARY_VIDEO_MODEL,
                 "prompt": prompt,
                 "reference_images": [photo_url],
-                "duration": AI_CLIP_SEC,
+                "duration": clip_sec,
                 "resolution": RESOLUTION,
                 "aspect_ratio": ASPECT_RATIO,
                 "generate_audio": False,
@@ -369,18 +526,16 @@ async def try_animate_photo_with_seedance(photo_url: str, hint: str, out_mp4_pat
     async with httpx.AsyncClient(timeout=45.0) as client:
         create_data: dict[str, Any] | None = None
         for mode_name, body in candidates:
-            print(f"I2V попытка {PRIMARY_VIDEO_MODEL} [{mode_name}]...", flush=True)
+            print(f"Сцена #{scene.get('scene_number')} -> Seedance [{mode_name}] ({clip_sec}s)...", flush=True)
             resp = await client.post(f"{PROXY_BASE_URL}/videos", headers=headers, json=body)
             if resp.status_code < 400:
                 create_data = resp.json()
-                print(f"I2V задача принята [{mode_name}]", flush=True)
                 break
-            print(f"I2V отклонён [{mode_name}]: {resp.status_code} {resp.text[:200]}", flush=True)
+            print(f"Seedance отклонил [{mode_name}]: {resp.status_code} {resp.text[:200]}", flush=True)
             if resp.status_code not in (400, 422):
                 return False
 
         if not create_data:
-            print("Seedance не принял I2V-поля — использую реальные фото напрямую через FFmpeg.", flush=True)
             return False
 
         job_id = _extract_job_id(create_data) or ""
@@ -400,7 +555,7 @@ async def try_animate_photo_with_seedance(photo_url: str, hint: str, out_mp4_pat
                 poll_data = poll_resp.json()
                 status = _extract_status(poll_data)
                 if status in {"failed", "error", "cancelled", "canceled"}:
-                    print(f"I2V задача {job_id} failed: {json.dumps(poll_data, ensure_ascii=False)[:250]}", flush=True)
+                    print(f"Задача {job_id} завершилась со статусом '{status}'", flush=True)
                     return False
                 if status in {"completed", "succeeded", "done", "success"}:
                     video_url = _resolve_video_url(poll_data, job_id)
@@ -449,20 +604,37 @@ def _find_cyrillic_font() -> str:
     return ""
 
 
-def _chunk_adhd_subtitles(text: str, words_per_chunk: int = 3) -> list[str]:
-    words = [w for w in re.sub(r"\s+", " ", text).strip().split(" ") if w]
+def _wrap_lines(text: str, max_chars: int = 20, max_lines: int = 2) -> list[str]:
+    clean = _strip_style_tags(text)
+    words = [w for w in clean.split(" ") if w]
     if not words:
         return []
-    chunks = [" ".join(words[i : i + words_per_chunk]) for i in range(0, len(words), words_per_chunk)]
-    return chunks
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip() if cur else w
+        if len(cand) <= max_chars:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w[:max_chars]
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return lines
 
 
 def _build_subtitle_filters(text: str, seg_dur: float, font_arg: str) -> list[str]:
-    chunks = _chunk_adhd_subtitles(text, words_per_chunk=3)
-    if not chunks:
+    words = [w for w in _strip_style_tags(text).split(" ") if w]
+    if not words:
         return []
+    # Короткие СДВГ-фрагменты по 3 слова с переносом на 1-2 строки, гарантированно влезают в 480px
+    chunks = [" ".join(words[i : i + 3]) for i in range(0, len(words), 3)]
     weights = [max(len(c), 4) for c in chunks]
     total_w = sum(weights)
+
     filters: list[str] = []
     cur_t = 0.0
     for idx, (chunk, w) in enumerate(zip(chunks, weights)):
@@ -472,13 +644,18 @@ def _build_subtitle_filters(text: str, seg_dur: float, font_arg: str) -> list[st
         else:
             cur_t += seg_dur * (w / total_w)
             t1 = round(min(cur_t, seg_dur), 2)
-        escaped = _escape_drawtext(chunk.upper())
-        # Контрастные динамичные субтитры в стиле Shorts/Reels
-        filters.append(
-            f"drawtext=text='{escaped}'{font_arg}:fontcolor=#FFE600:fontsize=34:"
-            f"borderw=4:bordercolor=black:shadowcolor=black@0.8:shadowx=2:shadowy=2:"
-            f"x=(w-text_w)/2:y=h-250:enable='between(t,{t0},{t1})'"
-        )
+
+        lines = _wrap_lines(chunk, max_chars=20, max_lines=2)
+        line_h = 30
+        base_y = HEIGHT - 205 - max(len(lines) - 1, 0) * line_h
+        for li, line in enumerate(lines):
+            escaped = _escape_drawtext(line)
+            y_pos = base_y + li * line_h
+            filters.append(
+                f"drawtext=text='{escaped}'{font_arg}:fontcolor=#FFE600:fontsize=22:"
+                f"borderw=3:bordercolor=black@0.92:shadowcolor=black@0.75:shadowx=2:shadowy=2:"
+                f"x=(w-text_w)/2:y={y_pos}:enable='between(t,{t0},{t1})'"
+            )
     return filters
 
 
@@ -492,14 +669,13 @@ def render_photo_segment(
     font_arg: str,
 ) -> None:
     frames = max(int(round(dur * FPS)), 12)
-    # Чередуем разные направления динамичного движения (СДВГ-ритм без статики)
     mode = scene_idx % 3
     if mode == 0:
-        zp = f"zoompan=z='min(zoom+0.0028,1.22)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+        zp = f"zoompan=z='min(zoom+0.0026,1.20)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
     elif mode == 1:
-        zp = f"zoompan=z='if(lte(zoom,1.0),1.18,max(1.0,zoom-0.0024))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+        zp = f"zoompan=z='1.14':x='(iw-iw/zoom)*on/{frames}':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
     else:
-        zp = f"zoompan=z='1.15':x='(iw-iw/zoom)*on/{frames}':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+        zp = f"zoompan=z='1.14':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)*(on/{frames})':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
 
     vf = [
         f"scale={WIDTH * 2}:{HEIGHT * 2}:force_original_aspect_ratio=increase,crop={WIDTH * 2}:{HEIGHT * 2}",
@@ -536,7 +712,7 @@ def render_video_segment(
     vf = [
         f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT}",
         f"fps={FPS}",
-        "eq=contrast=1.05:saturation=1.08",
+        "eq=contrast=1.06:saturation=1.10",
     ]
     vf.extend(_build_subtitle_filters(sub_text, dur, font_arg))
     vf_chain = ",".join(vf)
@@ -571,10 +747,9 @@ def concat_and_add_progress_bar(segment_paths: list[str], total_dur: float, fina
         stderr=subprocess.PIPE,
     )
 
-    # Тонкая изумрудная полоса прогресса удержания вверху экрана
     progress_filter = (
-        f"drawbox=x=0:y=0:w=iw:h=8:color=black@0.35:t=fill,"
-        f"drawbox=x=0:y=0:w='iw*min(t/{max(total_dur, 0.1):.2f},1)':h=8:color=#00E5B0:t=fill"
+        f"drawbox=x=0:y=0:w=iw:h=7:color=black@0.35:t=fill,"
+        f"drawbox=x=0:y=0:w='iw*min(t/{max(total_dur, 0.1):.2f},1)':h=7:color=#00E5B0:t=fill"
     )
     res = subprocess.run(
         [
@@ -615,15 +790,15 @@ async def main() -> None:
     t0 = time.perf_counter()
     try:
         draft = await fetch_draft(DRAFT_ID)
-        scenes = _extract_scenes(draft)
         photo_catalog = await fetch_photo_catalog(PHOTO_LIMIT)
         if not photo_catalog:
             raise RuntimeError("В stock_media нет активных фото с public_url")
-        scene_photos = _pick_scene_photos(scenes, photo_catalog)
+
+        scenes = await build_director_script_with_deepseek(draft, photo_catalog)
         font_path = _find_cyrillic_font()
         font_arg = f":fontfile='{_escape_drawtext(font_path)}'" if font_path else ""
 
-        _log_step(f"Черновик #{DRAFT_ID}: {len(scenes)} сцен, подобрано {len(scene_photos)} реальных фото", t0)
+        _log_step(f"Черновик #{DRAFT_ID}: {len(scenes)} сцен готово, фото в каталоге={len(photo_catalog)}", t0)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
@@ -631,7 +806,7 @@ async def main() -> None:
             total_dur = 0.0
             ai_clips_used = 0
 
-            for idx, (scene, photo_url) in enumerate(zip(scenes, scene_photos)):
+            for idx, scene in enumerate(scenes):
                 if total_dur >= MAX_DURATION_SEC:
                     break
 
@@ -642,16 +817,18 @@ async def main() -> None:
                     seg_dur = max(remaining, 1.0)
                 total_dur += seg_dur
 
+                photo_url = scene.get("photo_url") or photo_catalog[idx % len(photo_catalog)]["url"]
                 img_path = str(tmp / f"photo_{idx}.jpg")
                 await download_image(photo_url, img_path)
 
                 seg_mp4 = str(tmp / f"seg_{idx}.mp4")
-                sub_text = scene["on_screen_text"] or scene["voiceover"]
+                sub_text = scene.get("subtitle") or scene["voiceover"]
 
                 animated = False
-                if USE_AI_I2V_CLIPS and ai_clips_used < MAX_AI_CLIPS:
+                if ai_clips_used < MAX_AI_CLIPS:
                     ai_raw = str(tmp / f"ai_{idx}.mp4")
-                    animated = await try_animate_photo_with_seedance(photo_url, scene["visual_hint"], ai_raw)
+                    clip_len = min(max(int(round(seg_dur)), 3), AI_CLIP_SEC)
+                    animated = await generate_scene_with_seedance(scene, ai_raw, clip_len)
                     if animated:
                         ai_clips_used += 1
                         render_video_segment(ai_raw, aud_path, sub_text, seg_dur, seg_mp4, font_arg)
@@ -661,7 +838,7 @@ async def main() -> None:
 
                 segment_paths.append(seg_mp4)
                 _log_step(
-                    f"Сцена {idx + 1}/{len(scenes)} готова ({seg_dur:.1f}s, {'Seedance I2V' if animated else 'реальное фото + motion'})",
+                    f"Сцена {idx + 1}/{len(scenes)} готова ({seg_dur:.1f}s, {'Seedance' if animated else 'фото+пролёт'})",
                     t0,
                 )
 
@@ -671,7 +848,7 @@ async def main() -> None:
 
             await send_telegram_video(
                 final_mp4,
-                f"Beaugen Reels • #{DRAFT_ID} • {RESOLUTION} • {len(segment_paths)} сцен • I2V: {ai_clips_used} • {round(total_dur, 1)}s",
+                f"Beaugen Reels • #{DRAFT_ID} • {RESOLUTION} • {len(segment_paths)} сцен • Seedance: {ai_clips_used} • {round(total_dur, 1)}s",
             )
             _log_step(f"Видео отправлено в чат {CHAT_ID}", t0)
     except Exception as exc:
