@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,16 +20,23 @@ PROXY_BASE_URL = os.environ.get("PROXY_BASE_URL", "https://api.proxyapi.ru/v1").
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 DRAFT_ID = os.environ["DRAFT_ID"].strip()
 CHAT_ID = os.environ["CHAT_ID"].strip()
+PHOTO_LIMIT = max(int(os.environ.get("PHOTO_COUNT", "40")), 12)
 
 WIDTH = 1080
 HEIGHT = 1920
-FPS = 30
+FPS = 24
 
+# Сначала более бюджетные и быстрые модели, затем тяжёлые как fallback
 MODEL_CASCADE = [
+    "deepseek-chat",
+    "google/gemini-3.5-flash-lite",
     "claude-sonnet-4-6",
     "claude-opus-4-6",
-    "deepseek-chat",
 ]
+
+
+def _log_step(step: str, t0: float) -> None:
+    print(f"[+{time.perf_counter() - t0:.1f}s] {step}", flush=True)
 
 
 def _sb_headers() -> dict[str, str]:
@@ -53,7 +61,7 @@ async def fetch_draft(draft_id: str) -> dict[str, Any]:
     return rows[0]
 
 
-async def fetch_photo_catalog(limit: int = 80) -> list[dict[str, Any]]:
+async def fetch_photo_catalog(limit: int = 40) -> list[dict[str, Any]]:
     async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(
             f"{SUPABASE_URL}/rest/v1/stock_media",
@@ -154,25 +162,25 @@ async def synthesize_voice(scenes: list[dict[str, Any]], audio_path: str) -> flo
     for voice in ("ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"):
         for attempt in range(2):
             try:
-                communicate = edge_tts.Communicate(text, voice=voice, rate="+6%")
+                communicate = edge_tts.Communicate(text, voice=voice, rate="+8%")
                 with open(audio_path, "wb") as f:
                     async for chunk in communicate.stream():
                         if chunk["type"] == "audio":
                             f.write(chunk["data"])
                 if os.path.exists(audio_path) and os.path.getsize(audio_path) > 1024:
-                    print(f"Озвучка готова через edge-tts ({voice})")
+                    print(f"Озвучка готова через edge-tts ({voice})", flush=True)
                     tts_ok = True
                     break
             except Exception as exc:
-                print(f"edge-tts ({voice}, попытка {attempt + 1}) ошибка: {exc}")
-                await asyncio.sleep(1.5)
+                print(f"edge-tts ({voice}, попытка {attempt + 1}) ошибка: {exc}", flush=True)
+                await asyncio.sleep(1.0)
         if tts_ok:
             break
 
     if not tts_ok:
         from gtts import gTTS
 
-        print("Переключаюсь на резервный gTTS...")
+        print("Переключаюсь на резервный gTTS...", flush=True)
         gTTS(text=text, lang="ru").save(audio_path)
 
     probe = subprocess.run(
@@ -218,21 +226,19 @@ async def generate_motion_html(
         "ЖЁСТКИЕ ТРЕБОВАНИЯ:\n"
         "1. АКТУАЛЬНЫЙ ГОД: Сейчас 2026 год. Никогда не используй 2025 как текущий год.\n"
         "2. ЦВЕТОВАЯ ГАММА И БРЕНД BEAUGEN (beaugen.ru): Опирайся на фирменную палитру сайта beaugen.ru — "
-        "глубокий изумрудно-бирюзовый фирменный акцент (#008577 / #006B60), чистый белый (#FFFFFF) и светлые "
-        "поверхности/плашки, тёмно-графитовый текст (#182221) с высокой контрастностью, аккуратные акценты "
-        "в стиле «Beaugen • Институт красоты» (beaugen.ru, Москва, ул. Рябиновая, д. 3, к. 2).\n"
-        "3. ЗАПРЕТ НА ПРЕЗЕНТАЦИИ И СЛАЙДЫ: Никаких статичных слайдов, презентационных карточек, длинных абзацев "
-        "или маркированных списков. Это должен быть быстрый, живой вертикальный монтаж в ритме Reels.\n"
-        "4. ВИРАЛЬНЫЙ МОНТАЖ И РИТМ: Меняй визуальные кадры и композиционные акценты каждые 1.8–2.4 секунды "
-        "в рамках total_duration_sec. Первые 0–2 сек — резкий цепляющий хук (3–5 крупных слов, быстрый вход). "
-        "На экране одновременно максимум 4–6 слов крупным шрифтом, динамичные анимации через CSS transform/opacity, "
-        "плавное движение камеры (Ken Burns / панорамирование / зум) на полноэкранных фото и яркий CTA в финале.\n"
+        "изумрудно-бирюзовый акцент (#008577 / #006B60), чистый белый (#FFFFFF) и светлые акценты, "
+        "тёмно-графитовый текст (#182221), аккуратный брендинг «Beaugen • Институт красоты» "
+        "(beaugen.ru, Москва, ул. Рябиновая, д. 3, к. 2).\n"
+        "3. ЗАПРЕТ НА ПРЕЗЕНТАЦИИ И СЛАЙДЫ: Никаких статичных слайдов, карточек-презентаций, длинных абзацев "
+        "или списков. Это должен быть быстрый, живой вертикальный монтаж в ритме Reels.\n"
+        "4. ВИРАЛЬНЫЙ МОНТАЖ И РИТМ: Смена визуальных кадров каждые 1.8–2.4 секунды в рамках total_duration_sec. "
+        "Первые 0–2 сек — резкий цепляющий хук (3–5 крупных слов, быстрый вход). "
+        "На экране одновременно максимум 4–6 слов крупным шрифтом, плавное движение камеры "
+        "(Ken Burns / панорамирование / зум) на полноэкранных фото и финальный CTA.\n"
         "5. ПОДБОР ФОТО ПО СМЫСЛУ: В user_prompt передан photo_catalog (список объектов с url и русскими tags). "
-        "Для каждого кадра выбирай фото из photo_catalog, чьи tags реально подходят по смыслу "
-        "к сцене, процедуре, объекту или настроению. Бери только точные URL из photo_catalog.\n"
-        "6. СТАБИЛЬНОСТЬ РЕНДЕРА: Вся анимация должна работать по времени (window.__REELS_TIME_MS__ и "
-        "reels:tick, плюс fallback на requestAnimationFrame), без зависимости от внешних шрифтов и кликов. "
-        "Если фото не прогрузилось — мягкий градиент в фирменных цветах Beaugen.\n"
+        "Выбирай только те URL из photo_catalog, чьи tags реально подходят по смыслу к сцене и кадру.\n"
+        "6. СТАБИЛЬНОСТЬ И ЛЁГКИЙ РЕНДЕР: Анимация по window.__REELS_TIME_MS__ и событию reels:tick "
+        "(с fallback на requestAnimationFrame), без тяжёлых blur-фильтров на весь экран и внешних шрифтов.\n"
         "Верни ТОЛЬКО готовый HTML-код без пояснений и markdown-блоков."
     )
 
@@ -261,10 +267,10 @@ async def generate_motion_html(
     }
 
     last_error: Exception | None = None
-    async with httpx.AsyncClient(timeout=90.0) as client:
+    async with httpx.AsyncClient(timeout=75.0) as client:
         for model in MODEL_CASCADE:
             try:
-                print(f"Генерирую motion HTML через модель: {model}")
+                print(f"Генерирую motion HTML через модель: {model}", flush=True)
                 resp = await client.post(
                     f"{PROXY_BASE_URL}/chat/completions",
                     headers=headers,
@@ -275,6 +281,7 @@ async def generate_motion_html(
                             {"role": "user", "content": user_prompt},
                         ],
                         "temperature": 0.7,
+                        "max_tokens": 6000,
                     },
                 )
                 resp.raise_for_status()
@@ -286,11 +293,11 @@ async def generate_motion_html(
                 raise ValueError("Ответ модели не похож на валидный HTML")
             except httpx.HTTPStatusError as exc:
                 last_error = exc
-                body = exc.response.text[:400] if exc.response is not None else ""
-                print(f"Модель {model} не сработала: {exc} | {body}")
+                body = exc.response.text[:300] if exc.response is not None else ""
+                print(f"Модель {model} не сработала: {exc} | {body}", flush=True)
             except Exception as exc:
                 last_error = exc
-                print(f"Модель {model} не сработала: {exc}")
+                print(f"Модель {model} не сработала: {exc}", flush=True)
 
     raise RuntimeError(f"Ни одна модель из MODEL_CASCADE не вернула валидный HTML: {last_error}")
 
@@ -311,8 +318,20 @@ async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec
             ],
         )
         page = await browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
-        await page.goto(Path(html_path).resolve().as_uri(), wait_until="networkidle")
-        await page.wait_for_timeout(500)
+        await page.goto(Path(html_path).resolve().as_uri(), wait_until="domcontentloaded")
+        await page.evaluate(
+            """async () => {
+                const imgs = Array.from(document.querySelectorAll('img'));
+                await Promise.all(imgs.map((img) => {
+                    if (img.complete) return Promise.resolve();
+                    return new Promise((resolve) => {
+                        const timer = setTimeout(resolve, 2500);
+                        img.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
+                        img.addEventListener('error', () => { clearTimeout(timer); resolve(); }, { once: true });
+                    });
+                }));
+            }"""
+        )
 
         ffmpeg_proc = subprocess.Popen(
             [
@@ -321,7 +340,7 @@ async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec
                 "-f",
                 "image2pipe",
                 "-vcodec",
-                "png",
+                "mjpeg",
                 "-r",
                 str(FPS),
                 "-i",
@@ -333,9 +352,9 @@ async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec
                 "-r",
                 str(FPS),
                 "-crf",
-                "20",
+                "22",
                 "-preset",
-                "fast",
+                "ultrafast",
                 raw_video_path,
             ],
             stdin=subprocess.PIPE,
@@ -353,9 +372,9 @@ async def record_html_to_video(html_path: str, raw_video_path: str, duration_sec
                     }""",
                     elapsed_ms,
                 )
-                png_bytes = await page.screenshot(type="png")
+                jpg_bytes = await page.screenshot(type="jpeg", quality=82)
                 if ffmpeg_proc.stdin:
-                    ffmpeg_proc.stdin.write(png_bytes)
+                    ffmpeg_proc.stdin.write(jpg_bytes)
         finally:
             if ffmpeg_proc.stdin:
                 ffmpeg_proc.stdin.close()
@@ -380,7 +399,7 @@ def mux_audio_and_video(raw_video_path: str, audio_path: str, final_video_path: 
             "-c:a",
             "aac",
             "-b:a",
-            "192k",
+            "160k",
             "-shortest",
             final_video_path,
         ],
@@ -409,10 +428,12 @@ async def send_telegram_error(message: str) -> None:
 
 
 async def main() -> None:
+    t0 = time.perf_counter()
     try:
         draft = await fetch_draft(DRAFT_ID)
         scenes = _extract_scenes(draft)
-        photo_catalog = await fetch_photo_catalog(80)
+        photo_catalog = await fetch_photo_catalog(PHOTO_LIMIT)
+        _log_step(f"Загружен черновик ({len(scenes)} сцен) и каталог ({len(photo_catalog)} фото)", t0)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
@@ -422,20 +443,27 @@ async def main() -> None:
             final_video_path = str(tmp / f"reels_{DRAFT_ID}.mp4")
 
             duration_sec = await synthesize_voice(scenes, audio_path)
+            _log_step(f"Озвучка готова ({duration_sec:.1f}s)", t0)
+
             html = await generate_motion_html(scenes, photo_catalog, duration_sec)
             Path(html_path).write_text(html, encoding="utf-8")
+            _log_step("HTML сгенерирован", t0)
 
             await record_html_to_video(html_path, raw_video_path, duration_sec)
+            _log_step("Кадры записаны в видео", t0)
+
             mux_audio_and_video(raw_video_path, audio_path, final_video_path)
+            _log_step("Аудио и видео сведены", t0)
+
             await send_telegram_video(final_video_path, f"Beaugen Reels • Черновик #{DRAFT_ID}")
-            print(f"Готово: Reels для #{DRAFT_ID} отправлен в чат {CHAT_ID}")
+            _log_step(f"Видео отправлено в чат {CHAT_ID}", t0)
     except Exception as exc:
         err_text = f"Ошибка сборки AI Reels #{DRAFT_ID}: {exc}"
-        print(err_text)
+        print(err_text, flush=True)
         try:
             await send_telegram_error(err_text)
         except Exception as tg_exc:
-            print(f"Не удалось отправить ошибку в Telegram: {tg_exc}")
+            print(f"Не удалось отправить ошибку в Telegram: {tg_exc}", flush=True)
         raise
 
 
